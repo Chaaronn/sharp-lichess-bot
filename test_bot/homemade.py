@@ -17,10 +17,10 @@ file_extension = ".exe" if platform == "win32" else ""
 class Stockfish(ExampleEngine):
     """A homemade engine that uses Stockfish."""
 
-    def __init__(self, commands: COMMANDS_TYPE, options: OPTIONS_GO_EGTB_TYPE, stderr: Optional[int],
+    def __init__(self, commands: COMMANDS_TYPE, options: OPTIONS_GO_EGTB_TYPE, silence_stderr: bool,
                  draw_or_resign: Configuration, game: Optional[model.Game], **popen_args: str) -> None:
         """Start Stockfish."""
-        super().__init__(commands, options, stderr, draw_or_resign, game, **popen_args)
+        super().__init__(commands, options, silence_stderr, draw_or_resign, game, **popen_args)
         self.engine = chess.engine.SimpleEngine.popen_uci(f"./TEMP/sf{file_extension}")
 
     def search(self, board: chess.Board, time_limit: chess.engine.Limit, ponder: bool, draw_offered: bool,

@@ -114,7 +114,9 @@ engine:                            # Engine settings.
 #     depth: 5                     # Search depth ply only.
 #     Do note that the go commands 'movetime' and 'nodes' are invalid and may cause bad time management for XBoard engines.
 
-  silence_stderr: false            # Some engines (yes you, Leela) are very noisy.
+  silence_stderr: false            # Some engines (yes you, Leela) are very noisy. Engine stderr output is always
+                                    # written to the log (so a crash/panic message is never lost); setting this to
+                                    # true just keeps it out of the console and main log file at normal verbosity.
 
 abort_time: 30                     # Time to abort a game in seconds when there is no activity.
 fake_think_time: false             # Artificially slow down the bot to pretend like it's thinking.

@@ -16,7 +16,7 @@ import logging
 from multiprocessing import Manager
 from queue import Queue
 import test_bot.lichess
-from lib import config
+from lib import config, engine_wrapper
 from lib.timer import Timer, to_seconds, seconds
 from typing import Optional
 from lib.engine_wrapper import test_suffix
@@ -350,3 +350,52 @@ def test_buggy_engine() -> None:
     assert win
     assert os.path.isfile(os.path.join(CONFIG["pgn_directory"],
                                        "bo vs b - zzzzzzzz.pgn"))
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_engine_stderr_logged() -> None:
+    """Stderr written by the engine subprocess should be captured in the log instead of discarded or inherited."""
+    log_filename = "TEMP/engine_stderr_test.log"
+    lichess_bot.logging_configurer(logging.DEBUG, log_filename, True)
+    try:
+        raw_config: CONFIG_DICT_TYPE = {"engine": {"dir": "test_bot",
+                                                   "name": "stderr_engine.py",
+                                                   "protocol": "uci",
+                                                   "interpreter": "python" if platform == "win32" else "python3"}}
+        config.insert_default_values(raw_config)
+        CONFIG = config.Configuration(raw_config)
+        with engine_wrapper.create_engine(CONFIG):
+            pass
+    finally:
+        lichess_bot.logging_configurer(logging_level, testing_log_file_name, True)
+
+    with open(log_filename, encoding="utf-8") as file:
+        log_contents = file.read()
+    logger.info("Finished Testing engine stderr logging")
+    assert "stderr-engine-test-output" in log_contents
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_engine_stderr_silenced() -> None:
+    """With `silence_stderr` enabled, the engine's stderr output should stay out of the normal log output."""
+    log_filename = "TEMP/engine_stderr_silenced_test.log"
+    lichess_bot.logging_configurer(logging.INFO, log_filename, True)
+    try:
+        raw_config: CONFIG_DICT_TYPE = {"engine": {"dir": "test_bot",
+                                                   "name": "stderr_engine.py",
+                                                   "protocol": "uci",
+                                                   "interpreter": "python" if platform == "win32" else "python3",
+                                                   "silence_stderr": True}}
+        config.insert_default_values(raw_config)
+        CONFIG = config.Configuration(raw_config)
+        with engine_wrapper.create_engine(CONFIG):
+            pass
+    finally:
+        lichess_bot.logging_configurer(logging_level, testing_log_file_name, True)
+
+    log_contents = ""
+    if os.path.isfile(log_filename):
+        with open(log_filename, encoding="utf-8") as file:
+            log_contents = file.read()
+    logger.info("Finished Testing silenced engine stderr logging")
+    assert "stderr-engine-test-output" not in log_contents

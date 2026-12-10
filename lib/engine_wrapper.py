@@ -53,8 +53,6 @@ def create_engine(engine_config: Configuration, game: Optional[model.Game] = Non
         for k, v in cfg.engine_options.items():
             commands.append(f"--{k}={v}" if v is not None else f"--{k}")
 
-    stderr = None if cfg.silence_stderr else subprocess.DEVNULL
-
     Engine: type[Union[UCIEngine, XBoardEngine, MinimalEngine]]
     if engine_type == "xboard":
         Engine = XBoardEngine
@@ -67,7 +65,7 @@ def create_engine(engine_config: Configuration, game: Optional[model.Game] = Non
             f"    Invalid engine type: {engine_type}. Expected xboard, uci, or homemade.")
     options = remove_managed_options(cfg.lookup(f"{engine_type}_options") or Configuration({}))
     logger.debug(f"Starting engine: {commands}")
-    return Engine(commands, options, stderr, cfg.draw_or_resign, game, cwd=cfg.working_dir)
+    return Engine(commands, options, cfg.silence_stderr, cfg.draw_or_resign, game, cwd=cfg.working_dir)
 
 
 def remove_managed_options(config: Configuration) -> OPTIONS_GO_EGTB_TYPE:
@@ -474,48 +472,91 @@ class EngineWrapper:
         self.engine.quit()
 
 
+def _log_engine_stderr(protocol: chess.engine.Protocol, line: str, level: int) -> None:
+    """Write a line of engine stderr output to the same log handlers lichess-bot already writes to."""
+    logger.log(level, f"{protocol!r}: stderr >> {line}")
+
+
+class _LoggingUCIProtocol(chess.engine.UciProtocol):
+    """A UCI protocol that logs stderr output instead of silently discarding or inheriting it."""
+
+    stderr_log_level = logging.WARNING
+
+    def error_line_received(self, line: str) -> None:
+        """Log a line the engine wrote to stderr."""
+        _log_engine_stderr(self, line, self.stderr_log_level)
+
+
+class _SilencedLoggingUCIProtocol(_LoggingUCIProtocol):
+    """Same as `_LoggingUCIProtocol`, but quiet enough to stay out of the console and main log file by default."""
+
+    stderr_log_level = logging.DEBUG
+
+
 class UCIEngine(EngineWrapper):
     """The class used to communicate with UCI engines."""
 
-    def __init__(self, commands: COMMANDS_TYPE, options: OPTIONS_GO_EGTB_TYPE, stderr: Optional[int],
+    def __init__(self, commands: COMMANDS_TYPE, options: OPTIONS_GO_EGTB_TYPE, silence_stderr: bool,
                  draw_or_resign: Configuration, game: Optional[model.Game], **popen_args: str) -> None:
         """
         Communicate with UCI engines.
 
         :param commands: The engine path and commands to send to the engine. e.g. ["engines/engine.exe", "--option1=value1"]
         :param options: The options to send to the engine.
-        :param stderr: Whether we should silence the stderr.
+        :param silence_stderr: Whether the engine's stderr output should be hidden from the console and main log file.
+                                It is always captured and written to the automatic debug log regardless of this
+                                setting, so a crash/panic message is never lost.
         :param draw_or_resign: Options on whether the bot should resign or offer draws.
         :param game: The first Game message from the game stream.
         :param popen_args: The cwd of the engine.
         """
         super().__init__(options, draw_or_resign)
-        self.engine = chess.engine.SimpleEngine.popen_uci(commands, timeout=60., debug=False, setpgrp=True, stderr=stderr,
-                                                          **popen_args)
+        protocol = _SilencedLoggingUCIProtocol if silence_stderr else _LoggingUCIProtocol
+        self.engine = chess.engine.SimpleEngine.popen(protocol, commands, timeout=60., debug=False, setpgrp=True,
+                                                       stderr=subprocess.PIPE, **popen_args)
         self.configure(options, game)
+
+
+class _LoggingXBoardProtocol(chess.engine.XBoardProtocol):
+    """An XBoard protocol that logs stderr output instead of silently discarding or inheriting it."""
+
+    stderr_log_level = logging.WARNING
+
+    def error_line_received(self, line: str) -> None:
+        """Log a line the engine wrote to stderr."""
+        _log_engine_stderr(self, line, self.stderr_log_level)
+
+
+class _SilencedLoggingXBoardProtocol(_LoggingXBoardProtocol):
+    """Same as `_LoggingXBoardProtocol`, but quiet enough to stay out of the console and main log file by default."""
+
+    stderr_log_level = logging.DEBUG
 
 
 class XBoardEngine(EngineWrapper):
     """The class used to communicate with XBoard engines."""
 
-    def __init__(self, commands: COMMANDS_TYPE, options: OPTIONS_GO_EGTB_TYPE, stderr: Optional[int],
+    def __init__(self, commands: COMMANDS_TYPE, options: OPTIONS_GO_EGTB_TYPE, silence_stderr: bool,
                  draw_or_resign: Configuration, game: Optional[model.Game], **popen_args: str) -> None:
         """
         Communicate with XBoard engines.
 
         :param commands: The engine path and commands to send to the engine. e.g. ["engines/engine.exe", "--option1=value1"]
         :param options: The options to send to the engine.
-        :param stderr: Whether we should silence the stderr.
+        :param silence_stderr: Whether the engine's stderr output should be hidden from the console and main log file.
+                                It is always captured and written to the automatic debug log regardless of this
+                                setting, so a crash/panic message is never lost.
         :param draw_or_resign: Options on whether the bot should resign or offer draws.
         :param game: The first Game message from the game stream.
         :param popen_args: The cwd of the engine.
         """
         super().__init__(options, draw_or_resign)
-        self.engine = chess.engine.SimpleEngine.popen_xboard(commands, timeout=60., debug=False, setpgrp=True,
-                                                             stderr=stderr, **popen_args)
+        protocol = _SilencedLoggingXBoardProtocol if silence_stderr else _LoggingXBoardProtocol
+        self.engine = chess.engine.SimpleEngine.popen(protocol, commands, timeout=60., debug=False, setpgrp=True,
+                                                       stderr=subprocess.PIPE, **popen_args)
         egt_paths = cast(EGTPATH_TYPE, options.pop("egtpath", {}) or {})
-        protocol = cast(chess.engine.XBoardProtocol, self.engine.protocol)
-        egt_features = protocol.features.get("egt", "")
+        protocol_instance = cast(chess.engine.XBoardProtocol, self.engine.protocol)
+        egt_features = protocol_instance.features.get("egt", "")
         if isinstance(egt_features, str):
             egt_types_from_engine = egt_features.split(",")
             for egt_type in filter(None, egt_types_from_engine):
@@ -538,7 +579,7 @@ class MinimalEngine(EngineWrapper):
     `notify`, etc.
     """
 
-    def __init__(self, commands: COMMANDS_TYPE, options: OPTIONS_GO_EGTB_TYPE, stderr: Optional[int],  # noqa: ARG002
+    def __init__(self, commands: COMMANDS_TYPE, options: OPTIONS_GO_EGTB_TYPE, silence_stderr: bool,  # noqa: ARG002
                  draw_or_resign: Configuration, game: Optional[model.Game] = None, name: Optional[str] = None,  # noqa: ARG002
                  **popen_args: str) -> None:  # noqa: ARG002 Unused argument popen_args
         """

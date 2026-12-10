@@ -166,6 +166,35 @@ class Matchmaking:
             weights = [1] * len(online_bots)
         return weights
 
+    def avoid_ultra_bullet_clock(self, match_config: Configuration, base_time: int,
+                                 increment: int) -> tuple[int, int, bool]:
+        """
+        Re-roll a timed clock that falls in the ultraBullet range.
+
+        Lichess's challenge API rejects a challenge from a bot account with "Invalid speed" if the
+        clock's estimated duration falls in the ultraBullet range, since bots cannot create those
+        challenges. Since base_time and increment are drawn independently, re-roll until a valid pairing
+        is found instead of sending a request that is guaranteed to be rejected.
+
+        :param match_config: The matchmaking configuration to draw replacement values from.
+        :param base_time: The currently chosen base time, in seconds.
+        :param increment: The currently chosen increment, in seconds.
+        :return: The (possibly re-rolled) base time and increment, and whether they are now valid.
+        """
+        attempts = 0
+        while estimated_game_duration(base_time, increment) < MIN_BOT_CHALLENGE_SECONDS and attempts < 20:
+            base_time = random.choice(match_config.challenge_initial_time)
+            increment = random.choice(match_config.challenge_increment)
+            attempts += 1
+
+        clock_is_valid = estimated_game_duration(base_time, increment) >= MIN_BOT_CHALLENGE_SECONDS
+        if not clock_is_valid:
+            logger.warning("The matchmaking challenge_initial_time/challenge_increment configuration only "
+                            f"produces ultraBullet-speed clocks (estimated duration below {MIN_BOT_CHALLENGE_SECONDS} "
+                            "seconds), which Lichess does not allow bots to challenge with. Skipping this "
+                            "matchmaking attempt.")
+        return base_time, increment, clock_is_valid
+
     def choose_opponent(self) -> tuple[Optional[str], int, int, int, str, str]:
         """Choose an opponent."""
         override_choice = random.choice(self.matchmaking_cfg.overrides.keys() + [None])
@@ -187,6 +216,11 @@ class Matchmaking:
             increment = 0
         else:
             days = 0
+
+        if not days:
+            base_time, increment, clock_is_valid = self.avoid_ultra_bullet_clock(match_config, base_time, increment)
+            if not clock_is_valid:
+                return None, base_time, increment, days, variant, mode
 
         game_type = game_category(variant, base_time, increment, days)
 
@@ -359,6 +393,23 @@ class Matchmaking:
         self.show_earliest_challenge_time()
 
 
+MIN_BOT_CHALLENGE_SECONDS = 30
+"""Lichess classifies a clock whose estimated duration is below this as "ultraBullet". A bot account is
+not allowed to create ultraBullet challenges via the challenge API, which Lichess rejects with a 400
+"Invalid speed" error."""
+
+
+def estimated_game_duration(base_time: int, increment: int) -> int:
+    """
+    Estimate a timed game's duration in seconds, the way Lichess does for speed classification.
+
+    :param base_time: The base time in seconds.
+    :param increment: The increment in seconds.
+    :return: The estimated game duration in seconds.
+    """
+    return base_time + increment * 40
+
+
 def game_category(variant: str, base_time: int, increment: int, days: int) -> str:
     """
     Get the game type (e.g. bullet, atomic, classical). Lichess has one rating for every variant regardless of time control.
@@ -369,15 +420,14 @@ def game_category(variant: str, base_time: int, increment: int, days: int) -> st
     :param days: If the game is correspondence, we have some days to play the move.
     :return: The game category.
     """
-    game_duration = base_time + increment * 40
     if variant != "standard":
         return variant
     if days:
         return "correspondence"
-    if game_duration < 179:
-        return "bullet"
-    if game_duration < 479:
-        return "blitz"
-    if game_duration < 1499:
-        return "rapid"
+
+    game_duration = estimated_game_duration(base_time, increment)
+    speed_thresholds = ((MIN_BOT_CHALLENGE_SECONDS, "ultraBullet"), (179, "bullet"), (479, "blitz"), (1499, "rapid"))
+    for threshold, speed in speed_thresholds:
+        if game_duration < threshold:
+            return speed
     return "classical"

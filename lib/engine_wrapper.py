@@ -1,6 +1,7 @@
 """Provides communication with the engine."""
 from __future__ import annotations
 import os
+import re
 import chess.engine
 import chess.polyglot
 import chess.syzygy
@@ -23,7 +24,7 @@ from lib.lichess_types import (ReadableType, ChessDBMoveType, LichessEGTBMoveTyp
                        ENGINE_INPUT_ARGS_TYPE, ENGINE_INPUT_KWARGS_TYPE)
 from extra_game_handlers import game_specific_options
 from operator import itemgetter
-from typing import Any, Optional, Union, Literal, cast
+from typing import Any, Optional, Union, Literal, NamedTuple, cast
 from types import TracebackType
 
 
@@ -78,6 +79,38 @@ def remove_managed_options(config: Configuration) -> OPTIONS_GO_EGTB_TYPE:
 
 PONDERPV_CHARACTERS = 6  # The length of ", Pv: ".
 
+# Matches the UCI info string a "Sharp Margin"-capable engine (e.g. sharp-rustic) emits when it deviates from its
+# top engine move to a sharper alternative, e.g.:
+# "info string Sharp line chosen: c2c3 (eval: -37) -> b2b4 | Alternatives: e2e4 (-37), d2d3 (-37), e2e3 (-37)"
+SHARP_LINE_CHOSEN_RE = re.compile(r"Sharp line chosen:\s*(?P<move>\S+)\s*\(eval:\s*(?P<eval>-?\d+)\)")
+
+
+class SharpLineChoice(NamedTuple):
+    """The move and evaluation (in centipawns) that the engine's Sharp Margin option chose over its top engine move."""
+
+    move: str
+    eval_cp: int
+
+
+def sharp_line_chat_text(sharp_line: Optional[SharpLineChoice], board: chess.Board,
+                         move: chess.engine.PlayResult) -> Optional[str]:
+    """
+    Build the spectator chat message for a sharp line, if the move that was actually played was the sharp line.
+
+    The evaluation is shown in pawns, rounded to 2 decimal places, matching `EngineWrapper.readable_score`, which is
+    how this bot already displays evaluations elsewhere (e.g. the `!eval` chat command).
+
+    :param sharp_line: The sharp line chosen during the search for `move`, if any.
+    :param board: The position `move` was chosen from.
+    :param move: The move that was actually played.
+    :return: The chat message to post, or None if no sharp line was played.
+    """
+    if not sharp_line or move.move is None or move.move.uci() != sharp_line.move:
+        return None
+    san_move = board.san(move.move)
+    eval_pawns = round(sharp_line.eval_cp / 100, 2)
+    return f"Sharp line chosen: {san_move} - {eval_pawns}"
+
 
 class EngineWrapper:
     """A wrapper used by all engines (UCI, XBoard, Homemade)."""
@@ -95,6 +128,7 @@ class EngineWrapper:
         self.go_commands = Configuration(cast(GO_COMMANDS_TYPE, options.pop("go_commands", {})) or {})
         self.move_commentary: list[InfoStrDict] = []
         self.comment_start_index = -1
+        self.sharp_line_chosen: Optional[SharpLineChoice] = None
 
     def configure(self, options: OPTIONS_GO_EGTB_TYPE, game: Optional[model.Game]) -> None:
         """
@@ -156,6 +190,10 @@ class EngineWrapper:
         draw_or_resign_cfg = engine_cfg.draw_or_resign
         lichess_bot_tbs = engine_cfg.lichess_bot_tbs
 
+        # Cleared here so a sharp line captured for a previous move can't leak into this one if this move doesn't
+        # come from a fresh engine search (e.g. a book, egtb, or online move).
+        self.sharp_line_chosen = None
+
         best_move: MOVE
         best_move = get_book_move(board, game, polyglot_cfg)
 
@@ -202,6 +240,9 @@ class EngineWrapper:
             li.resign(game.id)
         else:
             li.make_move(game.id, best_move)
+            chat_text = sharp_line_chat_text(self.sharp_line_chosen, board, best_move)
+            if chat_text:
+                li.chat(game.id, "spectator", chat_text)
 
     def add_go_commands(self, time_limit: chess.engine.Limit) -> chess.engine.Limit:
         """Add extra commands to send to the engine. For example, to search for 1000 nodes or up to depth 10."""
@@ -478,13 +519,30 @@ def _log_engine_stderr(protocol: chess.engine.Protocol, line: str, level: int) -
 
 
 class _LoggingUCIProtocol(chess.engine.UciProtocol):
-    """A UCI protocol that logs stderr output instead of silently discarding or inheriting it."""
+    """
+    A UCI protocol that logs stderr output instead of silently discarding or inheriting it.
+
+    Also watches stdout for the Sharp Margin option's "Sharp line chosen" info string, since by the time a search
+    ends, `chess.engine`'s own info dict only retains the *last* "info string" line it saw, which would be the
+    unrelated "Other sharp lines available" line if that one arrives after.
+    """
 
     stderr_log_level = logging.WARNING
+
+    def __init__(self) -> None:
+        """Initialize with no sharp line captured yet."""
+        super().__init__()
+        self.sharp_line_chosen: Optional[SharpLineChoice] = None
 
     def error_line_received(self, line: str) -> None:
         """Log a line the engine wrote to stderr."""
         _log_engine_stderr(self, line, self.stderr_log_level)
+
+    def line_received(self, line: str) -> None:
+        """Capture a "Sharp line chosen" info string, in addition to the normal UCI line handling."""
+        match = SHARP_LINE_CHOSEN_RE.search(line)
+        if match:
+            self.sharp_line_chosen = SharpLineChoice(match["move"], int(match["eval"]))
 
 
 class _SilencedLoggingUCIProtocol(_LoggingUCIProtocol):
@@ -515,6 +573,19 @@ class UCIEngine(EngineWrapper):
         self.engine = chess.engine.SimpleEngine.popen(protocol, commands, timeout=60., debug=False, setpgrp=True,
                                                        stderr=subprocess.PIPE, **popen_args)
         self.configure(options, game)
+
+    def search(self, board: chess.Board, time_limit: chess.engine.Limit, ponder: bool, draw_offered: bool,
+               root_moves: MOVE) -> chess.engine.PlayResult:
+        """
+        Tell the engine to search, capturing a "Sharp line chosen" info string if the engine sends one.
+
+        See `EngineWrapper.search` for parameter and return value details.
+        """
+        protocol = cast(_LoggingUCIProtocol, self.engine.protocol)
+        protocol.sharp_line_chosen = None
+        result = super().search(board, time_limit, ponder, draw_offered, root_moves)
+        self.sharp_line_chosen = protocol.sharp_line_chosen
+        return result
 
 
 class _LoggingXBoardProtocol(chess.engine.XBoardProtocol):

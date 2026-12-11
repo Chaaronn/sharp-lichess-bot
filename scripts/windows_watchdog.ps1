@@ -52,11 +52,15 @@ function Write-WatchdogLog {
 }
 
 function Test-BotRunning {
-    # Require both the checkout's own path and the script name in the command line, not just
-    # "lichess-bot.py" on its own, so a second unrelated checkout running on the same machine
-    # can't make this watchdog think its own bot is still alive.
+    # Identify this checkout's own bot by its resolved executable path (always absolute,
+    # regardless of whether it was launched with a relative or absolute argument) plus the
+    # script name, rather than matching "lichess-bot.py" alone - otherwise a second, unrelated
+    # checkout running on the same machine could make this watchdog think its own bot is alive.
     $running = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$RepoPath*" -and $_.CommandLine -like "*lichess-bot.py*" }
+        Where-Object {
+            $_.ExecutablePath -and $_.ExecutablePath -eq $PythonExe -and
+            $_.CommandLine -and $_.CommandLine -like "*lichess-bot.py*"
+        }
     return [bool]$running
 }
 

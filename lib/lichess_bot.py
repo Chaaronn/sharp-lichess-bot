@@ -24,6 +24,8 @@ import glob
 import platform
 import importlib.metadata
 import contextlib
+import ctypes
+import faulthandler
 from lib.config import load_config, Configuration, log_config
 from lib.conversation import Conversation, ChatLine
 from lib.timer import Timer, seconds, msec, hours, to_seconds
@@ -1241,8 +1243,79 @@ def check_python_version() -> None:
             raise out_of_date_error
 
 
+_fault_log_file: Optional[io.TextIOWrapper] = None
+_console_ctrl_handler_ref: Optional["ctypes._FuncPointer"] = None
+
+_CONSOLE_CTRL_EVENT_NAMES = {
+    0: "CTRL_C_EVENT",
+    1: "CTRL_BREAK_EVENT",
+    2: "CTRL_CLOSE_EVENT",
+    5: "CTRL_LOGOFF_EVENT",
+    6: "CTRL_SHUTDOWN_EVENT",
+}
+
+
+def enable_faulthandler() -> None:
+    """
+    Make hard native crashes (segfaults, fatal errors) leave a traceback instead of vanishing silently.
+
+    This has no effect on ordinary Python exceptions, which are already logged elsewhere. It only
+    helps with crashes that bypass Python's exception handling entirely.
+    """
+    global _fault_log_file
+    try:
+        os.makedirs(auto_log_directory, exist_ok=True)
+        _fault_log_file = open(os.path.join(auto_log_directory, "crash_traceback.log"), "a",  # noqa: SIM115
+                               encoding="utf-8")
+        faulthandler.enable(file=_fault_log_file, all_threads=True)
+    except OSError:
+        faulthandler.enable(all_threads=True)
+
+
+def _console_ctrl_handler(event: int) -> bool:
+    """
+    Record that Windows is terminating this process via a console control event.
+
+    Closing the console/terminal that hosts lichess-bot, logging off, or shutting down delivers a
+    console control event that Windows terminates the process for by default; Python's `signal`
+    module cannot catch this on Windows, so without this handler such a termination leaves no trace
+    at all (no exception, no exit code, nothing in the log). This writes directly to its own file,
+    bypassing the multiprocessing logging queue, since the event can hit every process attached to
+    the same console at once and the logging listener process may not survive long enough to receive
+    a queued record.
+    """
+    name = _CONSOLE_CTRL_EVENT_NAMES.get(event, f"UNKNOWN_EVENT_{event}")
+    message = (f"{datetime.datetime.now().isoformat()} Received Windows console control event "
+               f"{name} ({event}). Windows is terminating this process now; this is a likely cause "
+               "of past silent process disappearances.\n")
+    try:
+        os.makedirs(auto_log_directory, exist_ok=True)
+        with open(os.path.join(auto_log_directory, "console_ctrl_events.log"), "a", encoding="utf-8") as log_file:
+            log_file.write(message)
+            log_file.flush()
+    except Exception:  # noqa: S110 - this handler must never raise back into Windows.
+        pass
+    return False
+
+
+def register_console_ctrl_handler() -> None:
+    """On Windows, log console control events (close/logoff/shutdown) that would otherwise be untraceable."""
+    if sys.platform != "win32":
+        return
+    global _console_ctrl_handler_ref
+    try:
+        handler_type = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_uint)
+        _console_ctrl_handler_ref = handler_type(_console_ctrl_handler)
+        if not ctypes.windll.kernel32.SetConsoleCtrlHandler(_console_ctrl_handler_ref, True):
+            logger.warning("Failed to register a console control handler; silent shutdowns won't be logged.")
+    except Exception:
+        logger.exception("Failed to register a console control handler; silent shutdowns won't be logged.")
+
+
 def start_program() -> None:
     """Start lichess-bot and restart when needed."""
+    enable_faulthandler()
+    register_console_ctrl_handler()
     multiprocessing.set_start_method("spawn")
     try:
         while should_restart():

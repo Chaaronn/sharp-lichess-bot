@@ -431,6 +431,32 @@ def test_other_sharp_lines_available_does_not_trigger_capture() -> None:
     assert engine.sharp_line_chosen is None
 
 
+@pytest.mark.timeout(30, method="thread")
+def test_cancelled_ponder_does_not_leak_a_stale_sharp_line() -> None:
+    """
+    A sharp line announced while a cancelled ponder search winds down must not leak into the next search.
+
+    This reproduces a stray "Sharp line chosen" info string emitted by the engine as it stops a ponder search
+    whose prediction didn't match the opponent's actual move, before the next (real) search has even begun.
+    """
+    raw_config: CONFIG_DICT_TYPE = {"engine": {"dir": "test_bot",
+                                               "name": "ponder_sharp_line_engine.py",
+                                               "protocol": "uci",
+                                               "interpreter": "python" if platform == "win32" else "python3"}}
+    config.insert_default_values(raw_config)
+    CONFIG = config.Configuration(raw_config)
+    with engine_wrapper.create_engine(CONFIG) as engine:
+        board = chess.Board()
+        first = engine.search(board, chess.engine.Limit(time=0.1), True, False, [])
+        assert first.move == chess.Move.from_uci("e2e4")
+        board.push(first.move)
+        board.push(chess.Move.from_uci("c7c5"))  # The opponent didn't play the move the engine pondered on.
+        second = engine.search(board, chess.engine.Limit(time=0.1), False, False, [])
+    logger.info("Finished testing that a cancelled ponder's stray sharp line doesn't leak into the next search")
+    assert second.move == chess.Move.from_uci("g1f3")
+    assert engine.sharp_line_chosen is None
+
+
 def test_sharp_line_chat_text_for_the_played_move() -> None:
     """A chat message is built when the move actually played is the chosen sharp line."""
     board = chess.Board()

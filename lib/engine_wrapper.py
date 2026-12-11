@@ -539,7 +539,15 @@ class _LoggingUCIProtocol(chess.engine.UciProtocol):
         _log_engine_stderr(self, line, self.stderr_log_level)
 
     def line_received(self, line: str) -> None:
-        """Capture a "Sharp line chosen" info string, in addition to the normal UCI line handling."""
+        """
+        Capture a "Sharp line chosen" info string, in addition to the normal UCI line handling.
+
+        Ignored while the active command is pondering, i.e. continuing a search begun for a previous move, or
+        winding down after being told to stop for a new one: a sharp line announced then belongs to that other
+        move, not the one currently being searched for.
+        """
+        if getattr(self.command, "pondering", None):
+            return
         match = SHARP_LINE_CHOSEN_RE.search(line)
         if match:
             self.sharp_line_chosen = SharpLineChoice(match["move"], int(match["eval"]))

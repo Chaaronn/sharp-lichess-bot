@@ -52,9 +52,12 @@ function Write-WatchdogLog {
 }
 
 function Test-BotRunning {
-    $matches = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine -like "*lichess-bot.py*" }
-    return [bool]$matches
+    # Require both the checkout's own path and the script name in the command line, not just
+    # "lichess-bot.py" on its own, so a second unrelated checkout running on the same machine
+    # can't make this watchdog think its own bot is still alive.
+    $running = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction SilentlyContinue |
+        Where-Object { $_.CommandLine -and $_.CommandLine -like "*$RepoPath*" -and $_.CommandLine -like "*lichess-bot.py*" }
+    return [bool]$running
 }
 
 function Start-Bot {

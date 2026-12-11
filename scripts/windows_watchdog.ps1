@@ -59,7 +59,7 @@ function Test-BotRunning {
 
 function Start-Bot {
     Write-WatchdogLog "Bot not running. Starting: $PythonExe $BotScript"
-    Start-Process -FilePath $PythonExe -ArgumentList $BotScript -WorkingDirectory $RepoPath -WindowStyle Hidden
+    Start-Process -FilePath $PythonExe -ArgumentList "`"$BotScript`"" -WorkingDirectory $RepoPath -WindowStyle Hidden
 }
 
 Write-WatchdogLog "Watchdog started. Polling every $PollSeconds seconds. Repo: $RepoPath"

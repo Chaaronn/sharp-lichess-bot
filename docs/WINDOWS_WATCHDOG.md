@@ -87,7 +87,7 @@ the bot in the first place, so run it via Task Scheduler rather than an interact
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
     -Argument '-NoProfile -ExecutionPolicy Bypass -File "D:\Development\Chess\sharp-lichess-bot\scripts\windows_watchdog.ps1"'
 $trigger = New-ScheduledTaskTrigger -AtLogOn
-$settings = New-ScheduledTaskSettingsSet -Restart -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit 0
+$settings = New-ScheduledTaskSettingsSet -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit 0
 Register-ScheduledTask -TaskName "LichessBotWatchdog" -Action $action -Trigger $trigger -Settings $settings -RunLevel Highest
 ```
 

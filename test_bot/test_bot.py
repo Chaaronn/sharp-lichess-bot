@@ -399,3 +399,82 @@ def test_engine_stderr_silenced() -> None:
             log_contents = file.read()
     logger.info("Finished Testing silenced engine stderr logging")
     assert "stderr-engine-test-output" not in log_contents
+
+
+def sharp_line_engine_config(mode: str) -> config.Configuration:
+    """Build a config that runs `sharp_line_engine.py` in the given mode."""
+    raw_config: CONFIG_DICT_TYPE = {"engine": {"dir": "test_bot",
+                                               "name": "sharp_line_engine.py",
+                                               "protocol": "uci",
+                                               "interpreter": "python" if platform == "win32" else "python3",
+                                               "engine_options": {"mode": mode}}}
+    config.insert_default_values(raw_config)
+    return config.Configuration(raw_config)
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_sharp_line_chosen_captured_from_info_string() -> None:
+    """A "Sharp line chosen" info string should be captured as the move and evaluation the engine deviated to."""
+    with engine_wrapper.create_engine(sharp_line_engine_config("matching")) as engine:
+        result = engine.search(chess.Board(), chess.engine.Limit(time=0.1), False, False, [])
+    logger.info("Finished testing that a sharp line chosen info string is captured")
+    assert result.move == chess.Move.from_uci("e2e4")
+    assert engine.sharp_line_chosen == engine_wrapper.SharpLineChoice("e2e4", -37)
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_other_sharp_lines_available_does_not_trigger_capture() -> None:
+    """An "Other sharp lines available" info string alone should not be treated as a chosen sharp line."""
+    with engine_wrapper.create_engine(sharp_line_engine_config("alternatives_only")) as engine:
+        engine.search(chess.Board(), chess.engine.Limit(time=0.1), False, False, [])
+    logger.info("Finished testing that an alternatives-only info string does not trigger a capture")
+    assert engine.sharp_line_chosen is None
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_cancelled_ponder_does_not_leak_a_stale_sharp_line() -> None:
+    """
+    A sharp line announced while a cancelled ponder search winds down must not leak into the next search.
+
+    This reproduces a stray "Sharp line chosen" info string emitted by the engine as it stops a ponder search
+    whose prediction didn't match the opponent's actual move, before the next (real) search has even begun.
+    """
+    raw_config: CONFIG_DICT_TYPE = {"engine": {"dir": "test_bot",
+                                               "name": "ponder_sharp_line_engine.py",
+                                               "protocol": "uci",
+                                               "interpreter": "python" if platform == "win32" else "python3"}}
+    config.insert_default_values(raw_config)
+    CONFIG = config.Configuration(raw_config)
+    with engine_wrapper.create_engine(CONFIG) as engine:
+        board = chess.Board()
+        first = engine.search(board, chess.engine.Limit(time=0.1), True, False, [])
+        assert first.move == chess.Move.from_uci("e2e4")
+        board.push(first.move)
+        board.push(chess.Move.from_uci("c7c5"))  # The opponent didn't play the move the engine pondered on.
+        second = engine.search(board, chess.engine.Limit(time=0.1), False, False, [])
+    logger.info("Finished testing that a cancelled ponder's stray sharp line doesn't leak into the next search")
+    assert second.move == chess.Move.from_uci("g1f3")
+    assert engine.sharp_line_chosen is None
+
+
+def test_sharp_line_chat_text_for_the_played_move() -> None:
+    """A chat message is built when the move actually played is the chosen sharp line."""
+    board = chess.Board()
+    sharp_line = engine_wrapper.SharpLineChoice("e2e4", -37)
+    move = chess.engine.PlayResult(chess.Move.from_uci("e2e4"), None)
+    assert engine_wrapper.sharp_line_chat_text(sharp_line, board, move) == "Sharp line chosen: e4 - -0.37"
+
+
+def test_sharp_line_chat_text_for_a_different_played_move() -> None:
+    """No chat message is built if the move actually played differs from the chosen sharp line."""
+    board = chess.Board()
+    sharp_line = engine_wrapper.SharpLineChoice("e2e4", -37)
+    move = chess.engine.PlayResult(chess.Move.from_uci("d2d4"), None)
+    assert engine_wrapper.sharp_line_chat_text(sharp_line, board, move) is None
+
+
+def test_sharp_line_chat_text_without_a_sharp_line() -> None:
+    """No chat message is built if no sharp line was chosen during the search."""
+    board = chess.Board()
+    move = chess.engine.PlayResult(chess.Move.from_uci("e2e4"), None)
+    assert engine_wrapper.sharp_line_chat_text(None, board, move) is None

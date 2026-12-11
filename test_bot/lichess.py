@@ -151,6 +151,7 @@ class Lichess(OriginalLichess):
         self.clock_queue = clock_queue
         self.sent_game = False
         self.started_game_stream = False
+        self.sent_chat_messages: list[tuple[str, str, str]] = []
 
     def upgrade_to_bot_account(self) -> None:
         """Isn't used in tests."""
@@ -164,7 +165,8 @@ class Lichess(OriginalLichess):
         return False
 
     def chat(self, game_id: str, room: str, text: str) -> None:
-        """Isn't used in tests."""
+        """Record the chat message so tests can assert on it."""
+        self.sent_chat_messages.append((game_id, room, text))
 
     def abort(self, game_id: str) -> None:
         """Isn't used in tests."""

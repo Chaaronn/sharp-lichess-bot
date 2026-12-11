@@ -127,6 +127,12 @@ def watch_control_stream(control_queue: CONTROL_QUEUE_TYPE, li: lichess.Lichess)
                     control_queue.put_nowait(event)
                 else:
                     control_queue.put_nowait({"type": "ping"})
+
+            # The stream can also end on its own, with the remote side closing the connection
+            # without raising an exception. If this isn't logged and retried, lichess-bot will
+            # silently stop receiving events while the process keeps running and looks healthy.
+            logger.warning("Control stream closed by lichess.org without an error. Reconnecting.")
+            time.sleep(1)
         except Exception:
             error = traceback.format_exc()
             break

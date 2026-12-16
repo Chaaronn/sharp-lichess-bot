@@ -16,11 +16,11 @@ import logging
 from multiprocessing import Manager
 from queue import Queue
 import test_bot.lichess
-from lib import config, engine_wrapper
+from lib import config, engine_wrapper, model
 from lib.timer import Timer, to_seconds, seconds
 from typing import Optional
 from lib.engine_wrapper import test_suffix
-from lib.lichess_types import CONFIG_DICT_TYPE
+from lib.lichess_types import CONFIG_DICT_TYPE, GameEventType
 if "pytest" not in sys.modules:
     sys.exit(f"The script {os.path.basename(__file__)} should only be run by pytest.")
 from lib import lichess_bot
@@ -479,3 +479,121 @@ def test_sharp_line_chat_text_without_a_sharp_line() -> None:
     board = chess.Board()
     move = chess.engine.PlayResult(chess.Move.from_uci("e2e4"), None)
     assert engine_wrapper.sharp_line_chat_text(None, board, move) is None
+
+
+def chess960_engine_config(bestmove: str, log_path: str) -> config.Configuration:
+    """Build a config that runs `chess960_engine.py`, a fake engine that advertises `UCI_Chess960`."""
+    raw_config: CONFIG_DICT_TYPE = {"engine": {"dir": "test_bot",
+                                               "name": "chess960_engine.py",
+                                               "protocol": "uci",
+                                               "interpreter": "python" if platform == "win32" else "python3",
+                                               "engine_options": {"bestmove": bestmove, "log_path": log_path}}}
+    config.insert_default_values(raw_config)
+    return config.Configuration(raw_config)
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_chess960_sends_uci_chess960_true_and_round_trips_castling_move() -> None:
+    """
+    Check Chess960 option, FEN, and castling move handling.
+
+    For a Chess960 game, the engine should be told `UCI_Chess960=true`, receive the shredder-FEN starting
+    position, and the castling move it returns should round-trip, unchanged, into the king-captures-rook UCI
+    notation that `Lichess.make_move` sends to the lichess.org API (`str(move.move)`).
+    """
+    log_path = "TEMP/chess960_engine_commands.log"
+
+    # A non-standard (960) king/rook placement with the path between them already clear, so a castling move is
+    # legal immediately. The exact starting arrangement doesn't matter here, only that it's asymmetric (so the
+    # shredder FEN differs from a classical FEN) and that `chess960=True` governs castling notation.
+    chess960_fen = "3k4/8/8/8/8/8/8/R2K1R2 w KQ - 0 1"
+    board = chess.Board(chess960_fen, chess960=True)
+    castling_moves = [move for move in board.legal_moves if board.is_castling(move)]
+    assert castling_moves, "test FEN should have an immediately legal castling move"
+    kingside_move = next(move for move in castling_moves if board.is_kingside_castling(move))
+
+    with engine_wrapper.create_engine(chess960_engine_config(kingside_move.uci(), log_path)) as engine:
+        result = engine.search(board, chess.engine.Limit(time=0.1), False, False, [])
+
+    logger.info("Finished testing Chess960 UCI_Chess960 option and castling move round trip")
+    assert result.move == kingside_move
+    # This is exactly what `Lichess.make_move` sends to the lichess.org API for the played move.
+    assert str(result.move) == kingside_move.uci() == "d1f1"
+
+    with open(log_path, encoding="utf-8") as file:
+        commands = file.read().splitlines()
+    assert "setoption name UCI_Chess960 value true" in commands
+
+    position_commands = [line for line in commands if line.startswith("position fen")]
+    assert len(position_commands) == 1
+    sent_fen = position_commands[0].removeprefix("position fen ")
+    sent_board = chess.Board(sent_fen, chess960=True)
+    assert sent_board.fen() == board.fen()
+    assert sent_board.chess960
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_classical_game_sends_uci_chess960_false_and_uses_startpos() -> None:
+    """
+    Regression test: a classical game must still use `position startpos` and must never resolve to Chess960.
+
+    Even against an engine that advertises `UCI_Chess960` (as sharp-rustic now does), a classical game must set
+    the option to its default `false` and send the plain starting position, exactly as before this change.
+    """
+    log_path = "TEMP/classical_engine_commands.log"
+    board = chess.Board()
+
+    with engine_wrapper.create_engine(chess960_engine_config("e2e4", log_path)) as engine:
+        result = engine.search(board, chess.engine.Limit(time=0.1), False, False, [])
+
+    logger.info("Finished testing that a classical game's engine options are unchanged")
+    assert result.move == chess.Move.from_uci("e2e4")
+    assert str(result.move) == "e2e4"
+
+    with open(log_path, encoding="utf-8") as file:
+        commands = file.read().splitlines()
+    # `UCI_Chess960` already defaults to false on the engine side, so python-chess never has to send an explicit
+    # `setoption` for it here -- exactly as before this change, since classical games never touched that option.
+    assert not any("UCI_Chess960" in line for line in commands)
+    assert "position startpos" in commands
+    assert not any(line.startswith("position fen") for line in commands)
+
+
+def test_get_book_move_skips_chess960_even_if_a_chess960_book_is_configured() -> None:
+    """
+    Regression + Chess960 test for the opening book: classical book lookup is unchanged; Chess960 is always skipped.
+
+    No polyglot book is maintained for Chess960 positions, so the book is explicitly skipped for Chess960 games,
+    even if a (hypothetical) "chess960" book is configured -- rather than relying on it being absent.
+    """
+    opening_fen = "rn1q1rk1/pbp1bpp1/1p2pn1p/3p4/2PP3B/2N1PN2/PP2BPPP/R2QK2R w KQ - 2 9"
+    raw_config: CONFIG_DICT_TYPE = {"engine": {"polyglot": {"enabled": True,
+                                                            "book": {"standard": ["TEMP/gm2001.bin"],
+                                                                     "chess960": ["TEMP/gm2001.bin"]}}}}
+    config.insert_default_values(raw_config)
+    polyglot_cfg = config.Configuration(raw_config).engine.polyglot
+    game_event: GameEventType = {"id": "zzzzzzzz",
+                                 "variant": {"key": "standard", "name": "Standard", "short": "Std"},
+                                 "clock": {"initial": 60000, "increment": 2000}, "speed": "bullet",
+                                 "perf": {"name": "Bullet"}, "rated": True, "createdAt": 1600000000000,
+                                 "white": {"id": "bo", "name": "bo", "title": "BOT", "rating": 3000},
+                                 "black": {"id": "b", "name": "b", "title": "BOT", "rating": 3000, "provisional": True},
+                                 "initialFen": "startpos", "type": "gameFull",
+                                 "state": {"type": "gameState", "moves": "", "wtime": 1000000, "btime": 1000000,
+                                           "winc": 2000, "binc": 2000, "status": "started"}}
+    game = model.Game(game_event, "b", "https://lichess.org", datetime.timedelta(seconds=60))
+
+    if not os.path.exists("TEMP/gm2001.bin"):
+        response = requests.get("https://github.com/gmcheems-org/free-opening-books/raw/main/books/bin/gm2001.bin",
+                                allow_redirects=True)
+        response.raise_for_status()
+        with open("TEMP/gm2001.bin", "wb") as file:
+            file.write(response.content)
+
+    # Same position/book combination returns a move for a classical game (unchanged, pre-existing behavior)...
+    classical_move = engine_wrapper.get_book_move(chess.Board(opening_fen), game, polyglot_cfg).move
+    assert classical_move == chess.Move.from_uci("h4f6")
+
+    # ...but is explicitly skipped for a Chess960 game, even though a "chess960" book is configured.
+    chess960_move = engine_wrapper.get_book_move(chess.Board(opening_fen, chess960=True), game, polyglot_cfg).move
+    assert chess960_move is None

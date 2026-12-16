@@ -661,6 +661,213 @@ def test_locked_timeout_skips_metadata_and_gh(tmp_path: Path) -> None:
     ) == "published"
 
 
+class CountingFetcher:
+    """Metadata fetcher that counts invocations and returns fixed metadata."""
+
+    def __init__(self, metadata: dict[str, JsonDict]) -> None:
+        """Store metadata to return for any game id lookup."""
+        self.metadata = metadata
+        self.calls: list[tuple[str, int]] = []
+
+    def __call__(self, username: str, max_games: int) -> dict[str, JsonDict]:
+        """Record one call and return the canned metadata."""
+        self.calls.append((username, max_games))
+        return self.metadata
+
+
+def test_min_interval_throttles_second_cycle_without_metadata_or_gh(tmp_path: Path) -> None:
+    """With min_interval set, an immediate second cycle returns throttled with zero metadata/gh calls."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+    first_fetcher = CountingFetcher(metadata)
+    first_gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "gh: Not Found (HTTP 404)"))
+
+    first = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=first_fetcher,
+        gh_runner=first_gh,
+        generated_at=FIXED_TIME,
+        min_interval=1800.0,
+        clock=lambda: 100000.0,
+    )
+    assert first == "published"
+    assert len(first_fetcher.calls) == 1
+    assert len(first_gh.put_calls) == 1
+    assert (tmp_path / sharp_lines_publish.LAST_CYCLE_FILENAME).read_text(encoding="utf-8") == "100000.0"
+
+    second_fetcher = CountingFetcher(metadata)
+    second_gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "gh: Not Found (HTTP 404)"))
+    second = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=second_fetcher,
+        gh_runner=second_gh,
+        generated_at=FIXED_TIME,
+        min_interval=1800.0,
+        clock=lambda: 100030.0,
+    )
+    assert second == "throttled"
+    assert second_fetcher.calls == []
+    assert second_gh.calls == []
+
+
+def test_min_interval_runs_again_after_interval_elapsed_and_updates_timestamp(tmp_path: Path) -> None:
+    """A cycle becomes due once elapsed >= min_interval (strict < throttles) and records the new time."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+    now = [1000.0]
+
+    def clock() -> float:
+        return now[0]
+
+    def run() -> str:
+        fetcher = CountingFetcher(metadata)
+        gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "gh: Not Found (HTTP 404)"))
+        return sharp_lines_publish.publish_once(
+            records_dir=str(tmp_path),
+            metadata_fetcher=fetcher,
+            gh_runner=gh,
+            generated_at=FIXED_TIME,
+            min_interval=1800.0,
+            clock=clock,
+        )
+
+    assert run() == "published"
+    last_path = tmp_path / sharp_lines_publish.LAST_CYCLE_FILENAME
+    assert float(last_path.read_text(encoding="utf-8")) == 1000.0
+
+    now[0] += 1799.0
+    assert run() == "throttled"
+    assert float(last_path.read_text(encoding="utf-8")) == 1000.0
+
+    now[0] += 1.0
+    assert run() == "published"
+    assert float(last_path.read_text(encoding="utf-8")) == 2800.0
+
+    now[0] += 100000.0
+    assert run() == "published"
+    assert float(last_path.read_text(encoding="utf-8")) == 102800.0
+
+
+def test_min_interval_unchanged_cycle_records_timestamp(tmp_path: Path) -> None:
+    """An unchanged cycle is a terminal success and updates the last-cycle timestamp."""
+    records = {"gameA": _record("gameA")}
+    metadata = {"gameA": _metadata("gameA")}
+    _write_record(tmp_path, records["gameA"])
+    remote = _local_payload(records, metadata, generated_at="2020-01-01T00:00:00Z")
+    gh = FakeGh(get_result=_remote_get_payload(remote, sha="same-sha"))
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=gh,
+        generated_at=FIXED_TIME,
+        min_interval=1800.0,
+        clock=lambda: 5555.0,
+    )
+    assert status == "unchanged"
+    last_path = tmp_path / sharp_lines_publish.LAST_CYCLE_FILENAME
+    assert float(last_path.read_text(encoding="utf-8")) == 5555.0
+
+
+def test_min_interval_missing_or_corrupt_timestamp_runs_cycle(tmp_path: Path) -> None:
+    """Missing, empty, corrupt or non-finite timestamps are treated as due."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+    last_path = tmp_path / sharp_lines_publish.LAST_CYCLE_FILENAME
+
+    for variant in (None, "", "garbage", "nan", "inf"):
+        if variant is None:
+            if last_path.exists():
+                last_path.unlink()
+        else:
+            last_path.write_text(variant, encoding="utf-8")
+        fetcher = CountingFetcher(metadata)
+        gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "gh: Not Found (HTTP 404)"))
+        status = sharp_lines_publish.publish_once(
+            records_dir=str(tmp_path),
+            metadata_fetcher=fetcher,
+            gh_runner=gh,
+            generated_at=FIXED_TIME,
+            min_interval=1800.0,
+            clock=lambda: 9000.0,
+        )
+        assert status == "published", f"variant {variant!r}"
+        assert len(fetcher.calls) == 1
+        assert len(gh.put_calls) == 1
+        assert float(last_path.read_text(encoding="utf-8")) == 9000.0
+
+
+def test_min_interval_error_cycle_leaves_old_timestamp_for_retry(tmp_path: Path) -> None:
+    """Transient error statuses do not advance the last-cycle timestamp, allowing a retry."""
+    _write_record(tmp_path, _record("gameA"))
+    last_path = tmp_path / sharp_lines_publish.LAST_CYCLE_FILENAME
+    last_path.write_text("500.0", encoding="utf-8")
+
+    def bad_fetcher(_username: str, _max_games: int) -> dict[str, JsonDict]:
+        raise RuntimeError("network down")
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=bad_fetcher,
+        gh_runner=FakeGh(),
+        generated_at=FIXED_TIME,
+        min_interval=1800.0,
+        clock=lambda: 10000.0,
+    )
+    assert status == "metadata-error"
+    assert last_path.read_text(encoding="utf-8") == "500.0"
+
+
+def test_publisher_default_cycle_passes_interval_as_min_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """SharpLinesPublisher wires its interval into publish_once via min_interval."""
+    calls: list[dict[str, Any]] = []
+
+    def fake_publish_once(**kwargs: Any) -> str:
+        calls.append(kwargs)
+        return "unchanged"
+
+    monkeypatch.setattr(sharp_lines_publish, "publish_once", fake_publish_once)
+    publisher = sharp_lines_publish.SharpLinesPublisher(interval=1234.5, startup_delay=0.0)
+    assert publisher._cycle() == "unchanged"  # noqa: SLF001
+    assert calls == [{"min_interval": 1234.5}]
+
+
+def test_concurrent_min_interval_calls_execute_only_one_cycle(tmp_path: Path) -> None:
+    """Two threads racing with min_interval set run one cycle and throttle the other."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+    fetcher = CountingFetcher(metadata)
+    gh = SharedStateGh(get_delay=0.1, put_delay=0.1)
+    results: list[str] = []
+    results_lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def worker() -> None:
+        barrier.wait(timeout=5.0)
+        status = sharp_lines_publish.publish_once(
+            records_dir=str(tmp_path),
+            metadata_fetcher=fetcher,
+            gh_runner=gh,
+            generated_at=FIXED_TIME,
+            min_interval=1800.0,
+            clock=lambda: 50000.0,
+        )
+        with results_lock:
+            results.append(status)
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+    assert sorted(results) == ["published", "throttled"]
+    assert len(fetcher.calls) == 1
+    assert gh.get_calls == 1
+    assert gh.put_calls == 1
+    assert gh.max_active == 1
+
+
 def _tap_job() -> dict[str, Any]:
     return {
         "game_id": "QGvQo3E3",

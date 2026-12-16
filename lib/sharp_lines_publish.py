@@ -10,6 +10,12 @@ Behaviour:
 - Started lazily from `lib.sharp_lines.record_tap_search` alongside the existing tap writer thread.
 - Waits `SHARP_LINES_PUBLISH_STARTUP_DELAY` seconds (default 25) before the first cycle, then runs a
   cycle every `SHARP_LINES_PUBLISH_INTERVAL` seconds (default 1800, i.e. 30 minutes).
+- The publish cycle cadence is global across every bot Pool worker process sharing the records
+  directory: each worker lazily starts its own publisher thread, but the last-cycle timestamp is
+  persisted in `<records_dir>/.publish.last` and checked under the cross-process publish lock. The
+  first worker whose cycle runs records the timestamp; other workers waking later (or newly spawned
+  workers starting their thread after their first move) see elapsed time below the interval and
+  quietly return "throttled", so at most one cycle runs per interval across all processes.
 - The first cycle reads the current remote file and skips the PUT when its content already matches,
   so an existing published payload is not rewritten.
 - `SHARP_LINES_PUBLISH_DISABLED=1` disables the publisher entirely.
@@ -21,9 +27,11 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import functools
 import hashlib
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -58,6 +66,7 @@ GH_TIMEOUT = 60.0
 DEFAULT_LOCK_TIMEOUT = 90.0
 LOCK_POLL_INTERVAL = 0.1
 LOCK_FILENAME = ".publish.lock"
+LAST_CYCLE_FILENAME = ".publish.last"
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 ENV_PUBLISH_DISABLED = "SHARP_LINES_PUBLISH_DISABLED"
@@ -85,6 +94,8 @@ class GhResult:
 GhRunner = Callable[[list[str], Optional[bytes]], GhResult]
 # fetcher(username, max_games) -> metadata keyed by game id.
 MetadataFetcher = Callable[[str, int], dict[str, JsonDict]]
+# clock() -> current epoch seconds.
+Clock = Callable[[], float]
 
 
 def _env_truthy(name: str) -> bool:
@@ -346,6 +357,47 @@ class PublishLock:
         self.release()
 
 
+def _last_cycle_path(records_dir: str) -> str:
+    return os.path.join(records_dir, LAST_CYCLE_FILENAME)
+
+
+def _read_last_cycle(records_dir: str) -> Optional[float]:
+    """Read the persisted last-cycle epoch timestamp, or None when missing/corrupt/unreadable."""
+    path = _last_cycle_path(records_dir)
+    try:
+        with open(path, encoding="utf-8") as handle:
+            raw = handle.read().strip()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        LOGGER.debug("Sharp-lines auto-publish: ignoring corrupt last-cycle timestamp in %s", path)
+        return None
+    if not math.isfinite(value):
+        LOGGER.debug("Sharp-lines auto-publish: ignoring non-finite last-cycle timestamp in %s", path)
+        return None
+    return value
+
+
+def _write_last_cycle(records_dir: str, value: float) -> None:
+    """Atomically persist the last-cycle epoch timestamp (caller must hold the publish lock)."""
+    path = _last_cycle_path(records_dir)
+    tmp_path = f"{path}.tmp.{os.getpid()}.{threading.get_ident()}"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as handle:
+            handle.write(repr(float(value)))
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except OSError:
+        LOGGER.debug("Sharp-lines auto-publish: failed to record last-cycle timestamp in %s", path, exc_info=True)
+        with contextlib.suppress(OSError):
+            os.remove(tmp_path)
+
+
 def publish_once(
     *,
     records_dir: Optional[str] = None,
@@ -359,6 +411,8 @@ def publish_once(
     branch: str = DEFAULT_BRANCH,
     remote_path: str = DEFAULT_REMOTE_PATH,
     lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
+    min_interval: float = 0.0,
+    clock: Optional[Clock] = None,
 ) -> str:
     """
     Run one compare-and-publish cycle, returning a short status string.
@@ -366,6 +420,9 @@ def publish_once(
     Never raises: errors are logged and the next cycle retries. Only `gh` subprocesses and
     metadata HTTP calls touch external state. Concurrent calls across processes are serialized
     with an OS file lock; a caller that cannot acquire it within `lock_timeout` returns "locked".
+    When `min_interval` > 0, the last successful cycle timestamp persisted in the records
+    directory is checked under the lock; a cycle that is not due returns "throttled" without any
+    metadata or `gh` calls. Successful cycles ("published" or "unchanged") record the timestamp.
     """
     try:
         return _publish_once_inner(
@@ -380,6 +437,8 @@ def publish_once(
             branch=branch,
             remote_path=remote_path,
             lock_timeout=lock_timeout,
+            min_interval=min_interval,
+            clock=clock,
         )
     except Exception:
         LOGGER.warning("Sharp-lines auto-publish cycle failed; will retry next interval", exc_info=True)
@@ -399,6 +458,8 @@ def _publish_once_inner(
     branch: str,
     remote_path: str,
     lock_timeout: float,
+    min_interval: float,
+    clock: Optional[Clock],
 ) -> str:
     resolved_dir = records_dir if records_dir is not None else sharp_lines.default_output_dir()
     records = publish_sharp_lines.load_records(resolved_dir)
@@ -414,7 +475,14 @@ def _publish_once_inner(
                 lock.timeout,
             )
             return "locked"
-        return _publish_cycle_locked(
+        now = (clock or time.time)()
+        if min_interval > 0:
+            last = _read_last_cycle(resolved_dir)
+            if last is not None and now - last < min_interval:
+                remaining = max(0.0, min_interval - (now - last))
+                LOGGER.debug("Sharp-lines auto-publish: next cycle not due for %.1fs; skipping", remaining)
+                return "throttled"
+        status = _publish_cycle_locked(
             records,
             metadata_fetcher=metadata_fetcher,
             gh_runner=gh_runner,
@@ -426,6 +494,9 @@ def _publish_once_inner(
             branch=branch,
             remote_path=remote_path,
         )
+        if status in ("published", "unchanged"):
+            _write_last_cycle(resolved_dir, now)
+        return status
 
 
 def _publish_cycle_locked(  # noqa: C901, PLR0911, PLR0912
@@ -542,10 +613,10 @@ class SharpLinesPublisher:
         startup_delay: float = DEFAULT_STARTUP_DELAY,
         cycle: Optional[Callable[[], str]] = None,
     ) -> None:
-        """Configure the publisher loop; `cycle` defaults to one real publish attempt."""
+        """Configure the publisher loop; `cycle` defaults to one globally throttled publish attempt."""
         self.interval = interval
         self.startup_delay = startup_delay
-        self._cycle = cycle or publish_once
+        self._cycle = cycle or functools.partial(publish_once, min_interval=self.interval)
         self._stop_event = threading.Event()
         self._thread = threading.Thread(target=self._run, name="sharp-lines-publisher", daemon=True)
 

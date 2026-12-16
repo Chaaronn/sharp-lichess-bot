@@ -58,6 +58,7 @@ GH_TIMEOUT = 60.0
 DEFAULT_LOCK_TIMEOUT = 90.0
 LOCK_POLL_INTERVAL = 0.1
 LOCK_FILENAME = ".publish.lock"
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 ENV_PUBLISH_DISABLED = "SHARP_LINES_PUBLISH_DISABLED"
 ENV_PUBLISH_INTERVAL = "SHARP_LINES_PUBLISH_INTERVAL"
@@ -131,6 +132,13 @@ def find_gh() -> Optional[str]:
     return None
 
 
+def _subprocess_creationflags() -> int:
+    """Return subprocess creation flags that suppress console windows on Windows; 0 on POSIX."""
+    if sys.platform == "win32":
+        return CREATE_NO_WINDOW
+    return 0
+
+
 def default_gh_runner(args: list[str], input_bytes: Optional[bytes] = None) -> GhResult:
     """Run `gh` with stored auth, capturing output and enforcing a timeout."""
     gh_path = find_gh()
@@ -142,6 +150,7 @@ def default_gh_runner(args: list[str], input_bytes: Optional[bytes] = None) -> G
         capture_output=True,
         timeout=GH_TIMEOUT,
         check=False,
+        creationflags=_subprocess_creationflags(),
     )
     return GhResult(
         returncode=completed.returncode,

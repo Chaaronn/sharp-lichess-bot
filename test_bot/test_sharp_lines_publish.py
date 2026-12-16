@@ -4,6 +4,7 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -172,6 +173,38 @@ def test_find_gh_prefers_path_and_falls_back_to_known_locations(monkeypatch: pyt
 
     monkeypatch.setattr("os.path.isfile", lambda _path: False)
     assert sharp_lines_publish.find_gh() is None
+
+
+def test_gh_subprocess_suppresses_console_window(monkeypatch: pytest.MonkeyPatch) -> None:
+    """default_gh_runner passes CREATE_NO_WINDOW on Windows and 0 creation flags on POSIX."""
+    captured: dict[str, Any] = {}
+
+    def fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        captured["cmd"] = cmd
+        captured["kwargs"] = kwargs
+        return subprocess.CompletedProcess(cmd, 0, stdout=b"{}", stderr=b"")
+
+    monkeypatch.setattr(sharp_lines_publish, "find_gh", lambda: r"C:\fake\gh.exe")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    monkeypatch.setattr("sys.platform", "win32")
+    assert sharp_lines_publish._subprocess_creationflags() == sharp_lines_publish.CREATE_NO_WINDOW  # noqa: SLF001
+    assert sharp_lines_publish.CREATE_NO_WINDOW == 0x08000000
+    result = sharp_lines_publish.default_gh_runner(["version"], b"input")
+    assert result == sharp_lines_publish.GhResult(0, "{}", "")
+    assert captured["cmd"] == [r"C:\fake\gh.exe", "version"]
+    assert captured["kwargs"]["creationflags"] == sharp_lines_publish.CREATE_NO_WINDOW
+    assert captured["kwargs"]["input"] == b"input"
+    assert captured["kwargs"]["capture_output"] is True
+    assert captured["kwargs"]["timeout"] == sharp_lines_publish.GH_TIMEOUT
+    assert captured["kwargs"]["check"] is False
+
+    captured.clear()
+    monkeypatch.setattr("sys.platform", "linux")
+    assert sharp_lines_publish._subprocess_creationflags() == 0  # noqa: SLF001
+    sharp_lines_publish.default_gh_runner(["version"])
+    assert captured["kwargs"]["creationflags"] == 0
+    assert captured["kwargs"]["input"] is None
 
 
 def test_disabled_env_does_not_start_publisher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

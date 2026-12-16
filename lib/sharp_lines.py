@@ -591,5 +591,9 @@ def record_tap_search(*, game_id: Optional[str], fen: str, ply: int, move_number
             "fallback_info": fallback_info,
         }
         _get_writer().submit(functools.partial(_handle_tap_job, out_dir, job))
+        with contextlib.suppress(Exception):
+            from lib import sharp_lines_publish  # noqa: PLC0415
+            if not sharp_lines_publish.is_publish_disabled():
+                sharp_lines_publish.ensure_started()
     except Exception:
         logger.debug("Failed to enqueue sharp-lines tap record", exc_info=True)

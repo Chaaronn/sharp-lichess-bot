@@ -1,0 +1,456 @@
+"""Tests for the runner-side background sharp-lines payload auto-publisher."""
+from __future__ import annotations
+
+import base64
+import json
+import threading
+from pathlib import Path
+from typing import Any, Optional
+
+import chess
+import pytest
+
+from lib import sharp_lines, sharp_lines_publish
+from scripts import publish_sharp_lines
+
+JsonDict = dict[str, Any]
+FIXED_TIME = "2026-12-16T09:00:00Z"
+
+
+@pytest.fixture(autouse=True)
+def _reset_publisher(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Shut down any singleton publisher thread and reset it around each test."""
+    sharp_lines_publish.shutdown(0.5)
+    monkeypatch.setattr(sharp_lines_publish, "_publisher", None)
+    yield
+    sharp_lines_publish.shutdown(0.5)
+    monkeypatch.setattr(sharp_lines_publish, "_publisher", None)
+
+
+def _move(ply: int = 1, *, pv: Optional[list[str]] = None) -> JsonDict:
+    return {
+        "ply": ply,
+        "moveNumber": (ply + 1) // 2,
+        "color": "w" if ply % 2 else "b",
+        "fen": chess.STARTING_FEN,
+        "played": "e2e4",
+        "bestmove": "e2e4",
+        "score": {"cp": 37 + ply},
+        "depth": 12,
+        "seldepth": 20,
+        "timeMs": 10,
+        "nodes": 100,
+        "pv": pv if pv is not None else ["e2e4", "e7e5"],
+    }
+
+
+def _record(game_id: str, moves: Optional[list[JsonDict]] = None) -> JsonDict:
+    return {
+        "schema": 1,
+        "gameId": game_id,
+        "source": "tap",
+        "updatedAt": "2026-12-16T09:00:00Z",
+        "moves": moves if moves is not None else [_move()],
+    }
+
+
+def _metadata(game_id: str, played_at: int = 1790939985642) -> JsonDict:
+    return {
+        "id": game_id,
+        "rated": True,
+        "speed": "blitz",
+        "createdAt": played_at,
+        "status": "resign",
+        "winner": "white",
+        "players": {
+            "white": {"user": {"name": "SharpRustic", "title": "BOT"}, "rating": 2891},
+            "black": {"user": {"name": "Opponent", "title": "BOT"}, "rating": 2870},
+        },
+        "opening": {"eco": "C50", "name": "Italian Game"},
+        "clock": {"initial": 180, "increment": 2},
+    }
+
+
+def _write_record(records_dir: Path, record: JsonDict) -> None:
+    path = records_dir / f"{record['gameId']}.json"
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _local_payload(records: dict[str, JsonDict], metadata: dict[str, JsonDict], *,
+                   generated_at: str = FIXED_TIME) -> JsonDict:
+    return publish_sharp_lines.build_payload(
+        records,
+        metadata,
+        username=sharp_lines_publish.DEFAULT_USERNAME,
+        max_games=sharp_lines_publish.DEFAULT_MAX_GAMES,
+        generated_at=generated_at,
+    )
+
+
+def _remote_get_payload(payload: JsonDict, *, sha: str = "remote-sha") -> sharp_lines_publish.GhResult:
+    data = publish_sharp_lines.serialize_payload(payload)
+    envelope = {"sha": sha, "content": base64.b64encode(data).decode("ascii")}
+    return sharp_lines_publish.GhResult(0, json.dumps(envelope), "")
+
+
+class FakeGh:
+    """Records gh invocations and replays canned GET/PUT responses."""
+
+    def __init__(self, get_result: Optional[sharp_lines_publish.GhResult] = None,
+                 put_result: Optional[sharp_lines_publish.GhResult] = None,
+                 *, get_error: Optional[Exception] = None,
+                 put_error: Optional[Exception] = None) -> None:
+        """Store canned results/errors for subsequent GET and PUT calls."""
+        self.get_result = get_result or sharp_lines_publish.GhResult(1, "", "gh: Not Found (HTTP 404)")
+        self.put_result = put_result or sharp_lines_publish.GhResult(0, "{}", "")
+        self.get_error = get_error
+        self.put_error = put_error
+        self.calls: list[tuple[list[str], Optional[bytes]]] = []
+
+    def __call__(self, args: list[str], input_bytes: Optional[bytes] = None) -> sharp_lines_publish.GhResult:
+        """Record one gh invocation and return (or raise) its canned outcome."""
+        self.calls.append((list(args), input_bytes))
+        is_put = "--method" in args and "PUT" in args
+        if is_put:
+            if self.put_error is not None:
+                raise self.put_error
+            return self.put_result
+        if self.get_error is not None:
+            raise self.get_error
+        return self.get_result
+
+    @property
+    def put_calls(self) -> list[tuple[list[str], bytes]]:
+        """Return recorded (args, stdin) pairs for calls that passed a JSON body."""
+        return [(args, body) for args, body in self.calls if body is not None]
+
+    def put_body(self, index: int = 0) -> JsonDict:
+        """Decode the JSON request body from the given PUT call."""
+        raw = self.put_calls[index][1].decode("utf-8")
+        body = json.loads(raw)
+        assert isinstance(body, dict)
+        return body
+
+
+def test_env_overrides_and_disable_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Environment overrides control disable, interval and startup delay; invalid values fall back."""
+    monkeypatch.delenv(sharp_lines_publish.ENV_PUBLISH_DISABLED, raising=False)
+    monkeypatch.delenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, raising=False)
+    monkeypatch.delenv(sharp_lines_publish.ENV_PUBLISH_STARTUP_DELAY, raising=False)
+    assert not sharp_lines_publish.is_publish_disabled()
+    assert sharp_lines_publish.publish_interval() == 300.0
+    assert sharp_lines_publish.publish_startup_delay() == 25.0
+
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_DISABLED, "1")
+    assert sharp_lines_publish.is_publish_disabled()
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_DISABLED, "true")
+    assert sharp_lines_publish.is_publish_disabled()
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_DISABLED, "0")
+    assert not sharp_lines_publish.is_publish_disabled()
+
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, "45")
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_STARTUP_DELAY, "7.5")
+    assert sharp_lines_publish.publish_interval() == 45.0
+    assert sharp_lines_publish.publish_startup_delay() == 7.5
+
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, "bogus")
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_STARTUP_DELAY, "-3")
+    assert sharp_lines_publish.publish_interval() == 300.0
+    assert sharp_lines_publish.publish_startup_delay() == 25.0
+
+
+def test_find_gh_prefers_path_and_falls_back_to_known_locations(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Gh discovery uses PATH first and then the known Windows install paths."""
+    monkeypatch.setattr("shutil.which", lambda _name: "gh-from-path")
+    assert sharp_lines_publish.find_gh() == "gh-from-path"
+
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+    monkeypatch.setattr("os.path.isfile", lambda path: path.endswith("scoop\\shims\\gh.exe"))
+    assert sharp_lines_publish.find_gh() == r"C:\Users\mattv\scoop\shims\gh.exe"
+
+    monkeypatch.setattr("os.path.isfile", lambda _path: False)
+    assert sharp_lines_publish.find_gh() is None
+
+
+def test_disabled_env_does_not_start_publisher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """SHARP_LINES_PUBLISH_DISABLED=1 prevents starting the thread and never runs a cycle."""
+    monkeypatch.setenv("SHARP_LINES_DIR", str(tmp_path))
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_DISABLED, "1")
+    created: list[dict[str, Any]] = []
+
+    class ExplodingPublisher:
+        def __init__(self, **kwargs: Any) -> None:
+            created.append(kwargs)
+            raise AssertionError("publisher must not be constructed when disabled")
+
+    monkeypatch.setattr(sharp_lines_publish, "SharpLinesPublisher", ExplodingPublisher)
+    assert sharp_lines_publish.ensure_started() is None
+    sharp_lines.record_tap_search(**_tap_job())
+    sharp_lines.flush(5.0)
+    assert sharp_lines_publish.get_publisher() is None
+    assert created == []
+
+
+def test_record_tap_search_starts_publisher_lazily(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enqueuing the first tap record starts the publisher singleton alongside the tap writer."""
+    monkeypatch.setenv("SHARP_LINES_DIR", str(tmp_path))
+    monkeypatch.delenv(sharp_lines_publish.ENV_PUBLISH_DISABLED, raising=False)
+
+    class FakePublisher:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+            self.started = False
+            self.stopped = False
+
+        def start(self) -> None:
+            self.started = True
+
+        def stop(self, timeout: float = 2.0) -> None:
+            _ = timeout
+            self.stopped = True
+
+    monkeypatch.setattr(sharp_lines_publish, "SharpLinesPublisher", FakePublisher)
+    sharp_lines.record_tap_search(**_tap_job())
+    sharp_lines.flush(5.0)
+    publisher = sharp_lines_publish.get_publisher()
+    assert isinstance(publisher, FakePublisher)
+    assert publisher.started
+    assert publisher.kwargs == {"interval": 300.0, "startup_delay": 25.0}
+
+
+def test_no_records_is_noop(tmp_path: Path) -> None:
+    """With no local tap records no metadata fetch or gh call happens."""
+    metadata_calls: list[tuple[str, int]] = []
+    gh = FakeGh()
+
+    def fetcher(username: str, max_games: int) -> dict[str, JsonDict]:
+        metadata_calls.append((username, max_games))
+        return {}
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=fetcher,
+        gh_runner=gh,
+        generated_at=FIXED_TIME,
+    )
+    assert status == "no-records"
+    assert metadata_calls == []
+    assert gh.calls == []
+
+
+def test_identical_remote_content_skips_put(tmp_path: Path) -> None:
+    """Matching remote content (ignoring generatedAt) performs only the GET and no PUT."""
+    records = {"gameA": _record("gameA")}
+    metadata = {"gameA": _metadata("gameA")}
+    _write_record(tmp_path, records["gameA"])
+    local = _local_payload(records, metadata, generated_at="2026-12-16T10:00:00Z")
+    remote = _local_payload(records, metadata, generated_at="2020-01-01T00:00:00Z")
+    gh = FakeGh(get_result=_remote_get_payload(remote, sha="same-sha"))
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=gh,
+        generated_at="2026-12-16T10:00:00Z",
+    )
+    assert status == "unchanged"
+    assert len(gh.calls) == 1
+    assert gh.put_calls == []
+    assert sharp_lines_publish.payload_fingerprint(local) == sharp_lines_publish.payload_fingerprint(remote)
+
+
+def test_changed_content_puts_expected_body(tmp_path: Path) -> None:
+    """Changed content pushes base64 local payload to the fixed repo/path/branch with remote sha."""
+    records = {"gameA": _record("gameA")}
+    metadata = {"gameA": _metadata("gameA")}
+    _write_record(tmp_path, records["gameA"])
+    remote = _local_payload({"gameA": _record("gameA", [_move(3)])}, metadata)
+    gh = FakeGh(get_result=_remote_get_payload(remote, sha="old-sha"))
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _max: metadata,
+        gh_runner=gh,
+        generated_at=FIXED_TIME,
+    )
+    assert status == "published"
+    assert len(gh.calls) == 2
+    get_args = gh.calls[0][0]
+    assert "repos/Chaaronn/sharp-rustic-live/contents/public/data/sharp-lines.json?ref=main" in get_args
+    put_args = gh.put_calls[0][0]
+    assert "--method" in put_args and "PUT" in put_args
+    assert "--input" in put_args and put_args[-1] == "-"
+    assert "repos/Chaaronn/sharp-rustic-live/contents/public/data/sharp-lines.json" in put_args
+    assert "repos/Chaaronn/sharp-rustic-live/contents/public/data/sharp-lines.json?ref=main" not in put_args
+
+    body = gh.put_body()
+    expected = _local_payload(records, metadata, generated_at=FIXED_TIME)
+    expected_games, expected_moves = sharp_lines_publish.payload_counts(expected)
+    assert body["branch"] == "main"
+    assert body["sha"] == "old-sha"
+    assert body["message"] == (
+        f"Auto-update sharp lines data from live bot ({expected_games} games, {expected_moves} moves)"
+    )
+    decoded = json.loads(base64.b64decode(body["content"]).decode("utf-8"))
+    assert decoded == expected
+    decoded["generatedAt"] = "different"
+    assert sharp_lines_publish.payload_fingerprint(decoded) == sharp_lines_publish.payload_fingerprint(expected)
+
+
+def test_first_time_404_puts_without_sha(tmp_path: Path) -> None:
+    """A 404 GET means the remote file is new, so the PUT omits sha."""
+    record = _record("gameA")
+    _write_record(tmp_path, record)
+    metadata = {"gameA": _metadata("gameA")}
+    gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "gh: Not Found (HTTP 404)"))
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=gh,
+        generated_at=FIXED_TIME,
+    )
+    assert status == "published"
+    assert len(gh.put_calls) == 1
+    body = gh.put_body()
+    assert "sha" not in body
+    assert body["branch"] == "main"
+    decoded = json.loads(base64.b64decode(body["content"]).decode("utf-8"))
+    assert decoded["games"][0]["id"] == "gameA"
+
+
+def test_non_404_get_failure_skips_put(tmp_path: Path) -> None:
+    """Auth/network GET failures are logged and skip the cycle without overwriting remote."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+    gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "gh: Bad credentials (HTTP 401)"))
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=gh,
+        generated_at=FIXED_TIME,
+    )
+    assert status == "get-failed"
+    assert len(gh.calls) == 1
+    assert gh.put_calls == []
+
+
+def test_put_conflict_failure_does_not_raise(tmp_path: Path) -> None:
+    """A failed PUT (e.g. 409 conflict) returns a status and retries next cycle."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+    gh = FakeGh(
+        get_result=sharp_lines_publish.GhResult(1, "", "gh: Not Found (HTTP 404)"),
+        put_result=sharp_lines_publish.GhResult(1, "", "gh: Conflict (HTTP 409)"),
+    )
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=gh,
+        generated_at=FIXED_TIME,
+    )
+    assert status == "put-failed"
+    assert len(gh.put_calls) == 1
+
+
+def test_cycle_errors_do_not_raise(tmp_path: Path) -> None:
+    """Metadata, GET, PUT and malformed remote errors are swallowed into statuses."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+
+    def bad_fetcher(_username: str, _max_games: int) -> dict[str, JsonDict]:
+        raise RuntimeError("network down")
+
+    assert sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path), metadata_fetcher=bad_fetcher,
+        gh_runner=FakeGh(), generated_at=FIXED_TIME,
+    ) == "metadata-error"
+    assert sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path), metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=FakeGh(get_error=TimeoutError("timed out")), generated_at=FIXED_TIME,
+    ) == "get-failed"
+    assert sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path), metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=FakeGh(get_result=sharp_lines_publish.GhResult(0, "not json", "")),
+        generated_at=FIXED_TIME,
+    ) == "remote-invalid"
+    assert sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path), metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=FakeGh(
+            get_result=sharp_lines_publish.GhResult(1, "", "HTTP 404"),
+            put_error=OSError("gh vanished"),
+        ),
+        generated_at=FIXED_TIME,
+    ) == "put-failed"
+
+
+def test_publisher_thread_swallows_cycle_exceptions() -> None:
+    """The daemon thread keeps looping after a raising cycle instead of propagating errors."""
+    calls = 0
+    two_calls = threading.Event()
+    lock = threading.Lock()
+
+    def cycle() -> str:
+        nonlocal calls
+        with lock:
+            calls += 1
+            if calls >= 2:
+                two_calls.set()
+        raise RuntimeError("boom")
+
+    publisher = sharp_lines_publish.SharpLinesPublisher(interval=0.01, startup_delay=0.0, cycle=cycle)
+    publisher.start()
+    try:
+        assert two_calls.wait(3.0)
+    finally:
+        publisher.stop(1.0)
+    assert calls >= 2
+
+
+def test_payload_respects_max_games_and_200kb_cap(tmp_path: Path) -> None:
+    """Auto-publish keeps only the 10 newest games and caps the encoded payload at 200 KB."""
+    records: dict[str, JsonDict] = {}
+    metadata: dict[str, JsonDict] = {}
+    long_pv = ["e2e4", "e7e5", "g1f3", "b8c6"] * 6
+    for index in range(12):
+        game_id = f"game{index:02d}"
+        record = _record(game_id, [_move(ply, pv=long_pv) for ply in range(1, 121)])
+        records[game_id] = record
+        metadata[game_id] = _metadata(game_id, played_at=1000 + index)
+        _write_record(tmp_path, record)
+    gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "HTTP 404"))
+
+    status = sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=gh,
+        generated_at=FIXED_TIME,
+    )
+    assert status == "published"
+    body = gh.put_body()
+    raw = base64.b64decode(body["content"])
+    assert len(raw) <= sharp_lines_publish.DEFAULT_MAX_BYTES
+    assert len(raw) == len(publish_sharp_lines.serialize_payload(json.loads(raw)))
+    decoded = json.loads(raw.decode("utf-8"))
+    assert len(decoded["games"]) <= 10
+    assert decoded["games"][0]["id"] == "game11"
+    assert all(game["id"] != "game00" for game in decoded["games"])
+    assert body["message"].startswith("Auto-update sharp lines data from live bot (")
+
+
+def _tap_job() -> dict[str, Any]:
+    return {
+        "game_id": "QGvQo3E3",
+        "fen": chess.STARTING_FEN,
+        "ply": 1,
+        "move_number": 1,
+        "color": "w",
+        "played": "e2e4",
+        "raw_info_line": "info depth 15 seldepth 32 score cp 914 time 4246 nodes 4426050 pv f1g1 d8e8 g1f1",
+        "raw_bestmove_line": "bestmove e2e4 ponder d8e8",
+        "raw_sharp_line": None,
+        "sharp_choice": None,
+        "fallback_info": None,
+    }

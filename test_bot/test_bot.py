@@ -228,6 +228,9 @@ def test_sf() -> None:
     CONFIG["engine"]["dir"] = "./TEMP/"
     CONFIG["engine"]["name"] = f"sf{file_extension}"
     CONFIG["engine"]["uci_options"]["Threads"] = 1
+    # `config.yml.default`'s own `ponder` now defaults to false (see #250); set it explicitly here so this test
+    # keeps exercising a real pondering engine instead of silently losing that coverage.
+    CONFIG["engine"]["ponder"] = True
     CONFIG["pgn_directory"] = "TEMP/sf_game_record"
     logger.info("Downloading Stockfish")
     try:
@@ -256,6 +259,9 @@ def test_lc0() -> None:
     CONFIG["engine"]["uci_options"]["Threads"] = 1
     CONFIG["engine"]["uci_options"].pop("Hash", None)
     CONFIG["engine"]["uci_options"].pop("Move Overhead", None)
+    # `config.yml.default`'s own `ponder` now defaults to false (see #250); set it explicitly here so this test
+    # keeps exercising a real pondering engine instead of silently losing that coverage.
+    CONFIG["engine"]["ponder"] = True
     CONFIG["pgn_directory"] = "TEMP/lc0_game_record"
     logger.info("Downloading LC0")
     try:
@@ -455,6 +461,163 @@ def test_cancelled_ponder_does_not_leak_a_stale_sharp_line() -> None:
     logger.info("Finished testing that a cancelled ponder's stray sharp line doesn't leak into the next search")
     assert second.move == chess.Move.from_uci("g1f3")
     assert engine.sharp_line_chosen is None
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_ponderhit_reuses_the_ponder_search_without_double_counting_either_clock() -> None:
+    """
+    When the opponent plays the pondered move, the runner must send `ponderhit`, never `stop` plus a fresh `go`.
+
+    This is the ponder-protocol path from issue #250's acceptance criteria: a correct prediction. python-chess's
+    `ponderhit` handling (which this exercises, not reimplements) keeps the already-running search instead of
+    starting a new one, and never re-sends the clocks the caller passes in for that second `search()` call --
+    it keeps counting from the clocks it adjusted and sent alongside the original `go ponder`. The fake engine
+    below asserts `ponderhit` is what it receives, so a regression to `stop` fails loudly here rather than
+    silently falling back to a slower, but still "working", path.
+    """
+    log_path = "TEMP/ponder_hit_engine_commands.log"
+    raw_config: CONFIG_DICT_TYPE = {"engine": {"dir": "test_bot",
+                                               "name": "ponder_hit_engine.py",
+                                               "protocol": "uci",
+                                               "interpreter": "python" if platform == "win32" else "python3",
+                                               "engine_options": {"log_path": log_path}}}
+    config.insert_default_values(raw_config)
+    CONFIG = config.Configuration(raw_config)
+    # A `PlayResult`, not a list, means "no root_moves restriction" -- an empty list instead would make
+    # python-chess append a stray `searchmoves 0000` to every logged `go` line (see `chess.engine.Protocol._go`).
+    no_root_moves = chess.engine.PlayResult(None, None)
+    with engine_wrapper.create_engine(CONFIG) as engine:
+        board = chess.Board()
+        first_limit = chess.engine.Limit(white_clock=60.0, black_clock=60.0, white_inc=2.0, black_inc=2.0)
+        first = engine.search(board, first_limit, True, False, no_root_moves)
+        assert first.move == chess.Move.from_uci("e2e4")
+        board.push(first.move)
+        board.push(chess.Move.from_uci("e7e5"))  # The opponent played exactly the move that was pondered.
+        # These are deliberately different from what the engine already has internally. If `ponderhit` is used
+        # (as it must be), they're never sent to the engine at all -- proven below by there being no third `go`.
+        second_limit = chess.engine.Limit(white_clock=1.0, black_clock=1.0, white_inc=2.0, black_inc=2.0)
+        second = engine.search(board, second_limit, True, False, no_root_moves)
+    logger.info("Finished testing that a ponderhit reuses the ponder search instead of restarting it")
+    assert second.move == chess.Move.from_uci("g1f3")
+
+    with open(log_path, encoding="utf-8") as file:
+        commands = file.read().splitlines()
+    assert commands.count("ponderhit") == 1
+    assert "stop" not in commands
+
+    go_lines = [line for line in commands if line.startswith("go")]
+    # Only the first real `go` and the ponder `go` are ever sent -- no third `go` for `second_limit`, confirming
+    # the ponderhit path was taken instead of a fresh search that could double-count the pondering time.
+    assert len(go_lines) == 2
+    assert go_lines[0] == "go wtime 60000 btime 60000 winc 2000 binc 2000"
+
+    ponder_go = go_lines[1].split()
+    assert ponder_go[1] == "ponder"
+    # Black isn't the side pondering (White is, after e2e4 e7e5), so its clock only gets the increment added --
+    # no time-used subtraction. If this were double-counted against the side NOT searching, it would be lower.
+    assert int(ponder_go[ponder_go.index("btime") + 1]) == 62000
+    # White's clock gets the increment too, minus the (small) time actually spent on the first real search.
+    white_ponder_clock = int(ponder_go[ponder_go.index("wtime") + 1])
+    assert 58000 <= white_ponder_clock <= 62000
+
+
+@pytest.mark.timeout(30, method="thread")
+def test_ponder_mismatch_sends_stop_then_a_fresh_go_with_the_real_clocks() -> None:
+    """
+    A ponder mismatch must `stop` the ponder search and restart with the real clocks.
+
+    When the opponent plays something other than the pondered move, the runner must `stop` the ponder search and
+    issue a fresh `go` for the real position -- carrying the real, server-reported clocks for both sides, not a
+    stale or further-adjusted estimate.
+
+    This is the ponder-protocol path from issue #250's acceptance criteria: a mismatch. The fake engine below
+    asserts `stop` is what it receives after `go ponder`, so a regression to `ponderhit` fails loudly here.
+    """
+    log_path = "TEMP/ponder_mismatch_engine_commands.log"
+    raw_config: CONFIG_DICT_TYPE = {"engine": {"dir": "test_bot",
+                                               "name": "ponder_mismatch_engine.py",
+                                               "protocol": "uci",
+                                               "interpreter": "python" if platform == "win32" else "python3",
+                                               "engine_options": {"log_path": log_path}}}
+    config.insert_default_values(raw_config)
+    CONFIG = config.Configuration(raw_config)
+    no_root_moves = chess.engine.PlayResult(None, None)
+    with engine_wrapper.create_engine(CONFIG) as engine:
+        board = chess.Board()
+        first_limit = chess.engine.Limit(white_clock=60.0, black_clock=60.0, white_inc=2.0, black_inc=2.0)
+        first = engine.search(board, first_limit, True, False, no_root_moves)
+        assert first.move == chess.Move.from_uci("e2e4")
+        board.push(first.move)
+        board.push(chess.Move.from_uci("c7c5"))  # The opponent didn't play the pondered e7e5.
+        # `ponder=True` here too -- in real play, `can_ponder` stays whatever the config/time-control decided for
+        # the whole game and isn't toggled per move, so what decides stop-vs-ponderhit is the board match, not
+        # this flag. Passing False here would force a `stop` regardless of the board, testing the wrong thing.
+        # The real, server-reported clocks for both sides after the opponent's actual move.
+        second_limit = chess.engine.Limit(white_clock=58.0, black_clock=55.0, white_inc=2.0, black_inc=2.0)
+        second = engine.search(board, second_limit, True, False, no_root_moves)
+    logger.info("Finished testing that a ponder mismatch restarts the search with the real clocks")
+    assert second.move == chess.Move.from_uci("d2d4")
+
+    with open(log_path, encoding="utf-8") as file:
+        commands = file.read().splitlines()
+    assert commands.count("stop") == 1
+    assert "ponderhit" not in commands
+
+    go_lines = [line for line in commands if line.startswith("go")]
+    # The first real `go`, the `go ponder` it triggers, and the fresh `go` after the mismatch -- no more.
+    assert len(go_lines) == 3
+    assert go_lines[0] == "go wtime 60000 btime 60000 winc 2000 binc 2000"
+    assert go_lines[1].startswith("go ponder wtime")
+    # The fresh `go` after the mismatch must carry exactly `second_limit` -- not the stale ponder-phase estimate,
+    # and not decremented a second time for time already accounted for during the (discarded) ponder search.
+    assert go_lines[2] == "go wtime 58000 btime 55000 winc 2000 binc 2000"
+
+
+@pytest.mark.timeout(90, method="thread")
+def test_engine_terminating_while_pondering_does_not_hang_or_crash_the_runner() -> None:
+    """
+    An engine that dies while a `go ponder` search is outstanding must not hang or crash the whole bot process.
+
+    `lib.lichess_bot.play_game` is wrapped in a `backoff` retry already relied on for exactly this kind of
+    misbehavior (see `test_buggy_engine`), so a `chess.engine.EngineTerminatedError` raised mid-ponder should
+    simply restart the engine subprocess and let the game continue to a normal conclusion, rather than hanging
+    or taking down the bot.
+    """
+    log_path = "TEMP/ponder_terminate_engine_commands.log"
+    marker_path = "TEMP/ponder_terminate_engine_crashed_once.marker"
+    for path in (log_path, marker_path):
+        if os.path.exists(path):
+            os.remove(path)
+
+    with open("./config.yml.default") as file:
+        CONFIG = yaml.safe_load(file)
+    CONFIG["token"] = ""
+    CONFIG["engine"]["dir"] = "test_bot"
+    CONFIG["engine"]["name"] = "ponder_terminate_engine.py"
+    CONFIG["engine"]["interpreter"] = "python" if platform == "win32" else "python3"
+    CONFIG["engine"]["ponder"] = True
+    CONFIG["engine"]["engine_options"] = {"log_path": log_path, "marker_path": marker_path}
+    # The fake engine only advertises the `Ponder` UCI option; drop the Stockfish-oriented defaults (Move Overhead,
+    # Threads, Hash, SyzygyPath, UCI_ShowWDL) that `config.yml.default` configures so engine startup succeeds.
+    CONFIG["engine"]["uci_options"] = {}
+    CONFIG["pgn_directory"] = "TEMP/ponder_terminate_game_record"
+
+    # Use the existing scripted buggy_engine.py as the white opponent so the game reaches checkmate quickly.
+    opponent_name = "buggy_engine" + (".bat" if platform == "win32" else ("_macos" if platform == "darwin" else ""))
+    opponent_path = os.path.join("test_bot", opponent_name)
+    if platform not in ("win32", "darwin"):
+        st = os.stat(opponent_path)
+        os.chmod(opponent_path, st.st_mode | stat.S_IEXEC)
+
+    win = run_bot(CONFIG, logging_level, opponent_path)
+    logger.info("Finished testing that an engine terminating mid-ponder doesn't hang or crash the runner")
+    assert win
+    assert os.path.isfile(os.path.join(CONFIG["pgn_directory"], "bo vs b - zzzzzzzz.pgn"))
+
+    with open(log_path, encoding="utf-8") as file:
+        commands = file.read().splitlines()
+    assert any(line.startswith("go ponder") for line in commands)
+    assert os.path.exists(marker_path)
 
 
 def test_sharp_line_chat_text_for_the_played_move() -> None:

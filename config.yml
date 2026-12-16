@@ -10,7 +10,13 @@ engine:                            # Engine settings.
   working_dir: ""                  # Directory where the chess engine will read and write files. If blank or missing, the current directory is used.
                                    # NOTE: If working_dir is set, the engine will look for files and directories relative to this directory, not where lichess-bot was launched. Absolute paths are unaffected.
   protocol: "uci"                  # "uci", "xboard" or "homemade"
-  ponder: true                     # Think on opponent's time.
+  ponder: false                    # Think on opponent's time. Only takes effect if the engine actually advertises
+                                   # a ponder move (`bestmove <move> ponder <move>`) -- confirm this before enabling.
+  ponder_time_controls:            # Restrict pondering to these speeds (e.g. exclude bullet). Leave empty/commented
+                                   # out for no restriction, i.e. ponder at every speed `ponder` above applies to.
+#   - blitz
+#   - rapid
+#   - classical
 
   polyglot:
     enabled: false                 # Activate polyglot book.

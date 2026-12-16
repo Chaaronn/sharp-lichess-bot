@@ -9,7 +9,9 @@ from unittest.mock import Mock
 import pytest
 from lib.lichess import stop
 from lib.lichess_bot import (auto_log_directory, enable_faulthandler, register_console_ctrl_handler,
-                             watch_control_stream, _console_ctrl_handler)
+                             watch_control_stream, _console_ctrl_handler, ponder_allowed_for_time_control)
+from lib import config
+from lib.lichess_types import CONFIG_DICT_TYPE
 
 
 class FakeEventStream:
@@ -132,3 +134,42 @@ def test_register_console_ctrl_handler_is_noop_off_windows(monkeypatch: pytest.M
     monkeypatch.setattr(sys, "platform", "linux")
 
     register_console_ctrl_handler()
+
+
+def test_ponder_time_controls_defaults_to_no_restriction() -> None:
+    """With `engine.ponder_time_controls` unset, the config default must impose no restriction (an empty list)."""
+    raw_config: CONFIG_DICT_TYPE = {}
+    config.insert_default_values(raw_config)
+    assert raw_config["engine"]["ponder_time_controls"] == []
+
+
+def test_ponder_time_controls_accepts_a_single_value_like_other_list_settings() -> None:
+    """A single string value (not a list) must be coerced to a one-item list, like `interpreter_options` is."""
+    raw_config: CONFIG_DICT_TYPE = {"engine": {"ponder_time_controls": "blitz"}}
+    config.insert_default_values(raw_config)
+    assert raw_config["engine"]["ponder_time_controls"] == ["blitz"]
+
+
+def test_ponder_allowed_for_time_control_is_unrestricted_when_the_list_is_empty() -> None:
+    """An empty `ponder_time_controls` list (the default) must not restrict pondering at any speed."""
+    assert ponder_allowed_for_time_control(True, False, "bullet", [])
+
+
+def test_ponder_allowed_for_time_control_excludes_a_speed_not_in_the_list() -> None:
+    """A non-empty `ponder_time_controls` list must exclude any speed it doesn't mention."""
+    assert not ponder_allowed_for_time_control(True, False, "bullet", ["blitz", "rapid", "classical"])
+
+
+def test_ponder_allowed_for_time_control_includes_a_speed_in_the_list() -> None:
+    """A non-empty `ponder_time_controls` list must still allow pondering at the speeds it does mention."""
+    assert ponder_allowed_for_time_control(True, False, "blitz", ["blitz", "rapid", "classical"])
+
+
+def test_ponder_allowed_for_time_control_never_turns_pondering_on() -> None:
+    """The per-time-control allow-list can only narrow pondering, never enable it when it was already off."""
+    assert not ponder_allowed_for_time_control(False, False, "blitz", ["blitz"])
+
+
+def test_ponder_allowed_for_time_control_ignores_the_list_for_correspondence() -> None:
+    """Correspondence games have their own `correspondence.ponder` switch and aren't restricted by this option."""
+    assert ponder_allowed_for_time_control(True, True, "correspondence", ["blitz"])

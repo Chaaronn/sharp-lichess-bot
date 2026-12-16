@@ -13,3 +13,4 @@ matchmaking_blocklist.json
 TEMP/*
 .env
 .env
+data/sharp-lines/

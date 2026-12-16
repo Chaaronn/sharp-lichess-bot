@@ -16,7 +16,7 @@ import math
 import contextlib
 from collections import Counter
 from collections.abc import Callable
-from lib import model, lichess
+from lib import model, lichess, sharp_lines
 from lib.config import Configuration, change_value_to_list
 from lib.timer import Timer, msec, seconds, msec_str, sec_str, to_seconds
 from lib.lichess_types import (ReadableType, ChessDBMoveType, LichessEGTBMoveType, OPTIONS_GO_EGTB_TYPE, OPTIONS_TYPE,
@@ -579,9 +579,12 @@ class _LoggingUCIProtocol(chess.engine.UciProtocol):
     stderr_log_level = logging.WARNING
 
     def __init__(self) -> None:
-        """Initialize with no sharp line captured yet."""
+        """Initialize with no sharp line or raw PV lines captured yet."""
         super().__init__()
         self.sharp_line_chosen: Optional[SharpLineChoice] = None
+        self.raw_info_line: Optional[str] = None
+        self.raw_bestmove_line: Optional[str] = None
+        self.raw_sharp_line: Optional[str] = None
 
     def error_line_received(self, line: str) -> None:
         """Log a line the engine wrote to stderr."""
@@ -589,13 +592,16 @@ class _LoggingUCIProtocol(chess.engine.UciProtocol):
 
     def line_received(self, line: str) -> None:
         """
-        Capture a "Sharp line chosen" info string, in addition to the normal UCI line handling.
+        Capture a "Sharp line chosen" info string and the final raw PV/bestmove lines.
 
         Ignored while the active command is pondering, i.e. continuing a search begun for a previous move, or
         winding down after being told to stop for a new one: a sharp line announced then belongs to that other
         move, not the one currently being searched for.
         """
         if getattr(self.command, "pondering", None):
+            return
+        command = self.command
+        if command is None or getattr(command, "state", None) == chess.engine.CommandState.CANCELLING:
             return
         match = SHARP_LINE_CHOSEN_RE.search(line)
         if match:
@@ -606,6 +612,11 @@ class _LoggingUCIProtocol(chess.engine.UciProtocol):
                 match["best_move"],
                 int(match["best_eval"]),
             )
+            self.raw_sharp_line = line
+        if sharp_lines.is_candidate_info_line(line):
+            self.raw_info_line = line
+        elif line.strip().startswith("bestmove"):
+            self.raw_bestmove_line = line
 
 
 class _SilencedLoggingUCIProtocol(_LoggingUCIProtocol):
@@ -636,18 +647,66 @@ class UCIEngine(EngineWrapper):
         self.engine = chess.engine.SimpleEngine.popen(protocol, commands, timeout=60., debug=False, setpgrp=True,
                                                        stderr=subprocess.PIPE, **popen_args)
         self.configure(options, game)
+        self.game_id = game.id if game is not None else None
 
     def search(self, board: chess.Board, time_limit: chess.engine.Limit, ponder: bool, draw_offered: bool,
                root_moves: MOVE) -> chess.engine.PlayResult:
         """
         Tell the engine to search, capturing a "Sharp line chosen" info string if the engine sends one.
 
+        Also queues the final raw UCI PV/bestmove for the runner-side sharp-lines tap.  Enqueueing is
+        non-blocking and never allowed to change the result or raise into the search/move path.
+
         See `EngineWrapper.search` for parameter and return value details.
         """
         protocol = cast(_LoggingUCIProtocol, self.engine.protocol)
         protocol.sharp_line_chosen = None
+        protocol.raw_info_line = None
+        protocol.raw_bestmove_line = None
+        protocol.raw_sharp_line = None
+        tap_board: Optional[tuple[str, int, int, str]]
+        try:
+            if self.game_id:
+                ply = board.fullmove_number * 2 - 1 if board.turn == chess.WHITE else board.fullmove_number * 2
+                tap_board = (board.fen(), ply, board.fullmove_number, "w" if board.turn == chess.WHITE else "b")
+            else:
+                tap_board = None
+        except Exception:
+            logger.debug("Could not snapshot board for sharp-lines tap", exc_info=True)
+            tap_board = None
         result = super().search(board, time_limit, ponder, draw_offered, root_moves)
         self.sharp_line_chosen = protocol.sharp_line_chosen
+        if tap_board is not None:
+            try:
+                fallback_info = None
+                if protocol.raw_info_line is None:
+                    fallback_info = sharp_lines.snapshot_play_result_info(dict(result.info))
+                sharp_choice: Optional[dict[str, Any]] = None
+                choice = protocol.sharp_line_chosen
+                if choice is not None:
+                    sharp_choice = {
+                        "move": choice.move,
+                        "eval_cp": choice.eval_cp,
+                        "continuation": choice.continuation,
+                        "best_move": choice.best_move,
+                        "best_eval_cp": choice.best_eval_cp,
+                    }
+                fen, ply, move_number, color = tap_board
+                sharp_lines.record_tap_search(
+                    game_id=self.game_id,
+                    fen=fen,
+                    ply=ply,
+                    move_number=move_number,
+                    color=color,
+                    played=result.move.uci() if result.move is not None else None,
+                    raw_info_line=protocol.raw_info_line,
+                    raw_bestmove_line=protocol.raw_bestmove_line,
+                    raw_sharp_line=protocol.raw_sharp_line,
+                    sharp_choice=sharp_choice,
+                    fallback_info=fallback_info,
+                )
+            except Exception:
+                logger.debug("Could not record sharp-lines tap move", exc_info=True)
         return result
 
 

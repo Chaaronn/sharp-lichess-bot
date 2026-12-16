@@ -9,7 +9,7 @@ It only commits when the meaningful payload content (everything except `generate
 Behaviour:
 - Started lazily from `lib.sharp_lines.record_tap_search` alongside the existing tap writer thread.
 - Waits `SHARP_LINES_PUBLISH_STARTUP_DELAY` seconds (default 25) before the first cycle, then runs a
-  cycle every `SHARP_LINES_PUBLISH_INTERVAL` seconds (default 300).
+  cycle every `SHARP_LINES_PUBLISH_INTERVAL` seconds (default 1800, i.e. 30 minutes).
 - The first cycle reads the current remote file and skips the PUT when its content already matches,
   so an existing published payload is not rewritten.
 - `SHARP_LINES_PUBLISH_DISABLED=1` disables the publisher entirely.
@@ -52,7 +52,7 @@ DEFAULT_REMOTE_PATH = "public/data/sharp-lines.json"
 DEFAULT_USERNAME = "SharpRustic"
 DEFAULT_MAX_GAMES = 10
 DEFAULT_MAX_BYTES = 200 * 1024
-DEFAULT_INTERVAL = 300.0
+DEFAULT_INTERVAL = 1800.0
 DEFAULT_STARTUP_DELAY = 25.0
 GH_TIMEOUT = 60.0
 DEFAULT_LOCK_TIMEOUT = 90.0

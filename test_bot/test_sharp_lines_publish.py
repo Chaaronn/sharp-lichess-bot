@@ -141,7 +141,7 @@ def test_env_overrides_and_disable_flag(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.delenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, raising=False)
     monkeypatch.delenv(sharp_lines_publish.ENV_PUBLISH_STARTUP_DELAY, raising=False)
     assert not sharp_lines_publish.is_publish_disabled()
-    assert sharp_lines_publish.publish_interval() == 300.0
+    assert sharp_lines_publish.publish_interval() == 1800.0
     assert sharp_lines_publish.publish_startup_delay() == 25.0
 
     monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_DISABLED, "1")
@@ -151,15 +151,24 @@ def test_env_overrides_and_disable_flag(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_DISABLED, "0")
     assert not sharp_lines_publish.is_publish_disabled()
 
-    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, "45")
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, "60")
     monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_STARTUP_DELAY, "7.5")
-    assert sharp_lines_publish.publish_interval() == 45.0
+    assert sharp_lines_publish.publish_interval() == 60.0
     assert sharp_lines_publish.publish_startup_delay() == 7.5
 
     monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, "bogus")
     monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_STARTUP_DELAY, "-3")
-    assert sharp_lines_publish.publish_interval() == 300.0
+    assert sharp_lines_publish.publish_interval() == 1800.0
     assert sharp_lines_publish.publish_startup_delay() == 25.0
+
+
+def test_publish_interval_defaults_to_30_minutes(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The default auto-publish interval is 30 minutes unless overridden by the environment."""
+    monkeypatch.delenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, raising=False)
+    assert sharp_lines_publish.publish_interval() == 1800.0
+
+    monkeypatch.setenv(sharp_lines_publish.ENV_PUBLISH_INTERVAL, "60")
+    assert sharp_lines_publish.publish_interval() == 60.0
 
 
 def test_find_gh_prefers_path_and_falls_back_to_known_locations(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -250,7 +259,7 @@ def test_record_tap_search_starts_publisher_lazily(tmp_path: Path, monkeypatch: 
     publisher = sharp_lines_publish.get_publisher()
     assert isinstance(publisher, FakePublisher)
     assert publisher.started
-    assert publisher.kwargs == {"interval": 300.0, "startup_delay": 25.0}
+    assert publisher.kwargs == {"interval": 1800.0, "startup_delay": 25.0}
 
 
 def test_no_records_is_noop(tmp_path: Path) -> None:

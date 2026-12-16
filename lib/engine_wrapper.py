@@ -976,9 +976,11 @@ def get_book_move(board: chess.Board, game: model.Game,
         return no_book_move
 
     if board.chess960:
-        variant = "chess960"
-    else:
-        variant = "standard" if board.uci_variant == "chess" else str(board.uci_variant)
+        # No polyglot book is maintained for Chess960 positions; skip explicitly instead of relying on a
+        # "chess960" book list being absent/empty from config to produce the same no-book-move result.
+        return no_book_move
+
+    variant = "standard" if board.uci_variant == "chess" else str(board.uci_variant)
 
     change_value_to_list(polyglot_cfg.config, "book", key=variant)
     books = polyglot_cfg.book.lookup(variant)

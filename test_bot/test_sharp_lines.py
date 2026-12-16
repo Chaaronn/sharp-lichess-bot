@@ -18,8 +18,9 @@ from lib.lichess_types import CONFIG_DICT_TYPE
 
 
 @pytest.fixture(autouse=True)
-def _flush_tap_writer() -> Iterator[None]:
+def _flush_tap_writer(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Ensure the background tap writer has processed prior jobs before/after each test."""
+    monkeypatch.setenv("SHARP_LINES_PUBLISH_DISABLED", "1")
     sharp_lines.flush(5.0)
     yield
     sharp_lines.flush(5.0)

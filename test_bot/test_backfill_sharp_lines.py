@@ -246,6 +246,31 @@ def test_backfill_merges_with_existing_tap_record(tmp_path: Path) -> None:
     assert merged["moves"][1]["score"] == {"cp": -20}
 
 
+def test_backfill_from_position_uses_fen_side_and_fullmove_for_ply(tmp_path: Path) -> None:
+    """A fromPosition search derives ply, moveNumber and color from the FEN board after its moves."""
+    ts = "2026-12-16 08:50:56,000"
+    fen_prefix = "r1bqk2r/pppp1Npp/2n2n2/2b1p3/2B1P3/8/PPPP1PPP/RNBQK2R b KQkq - 0 1"
+    prior_moves = ("c5f2 e1f1 d8e7 f7h8 d7d5 e4d5 c6d4 d5d6 e7d6 h8f7 d6e7")
+    lines = [
+        _searching(ts, "HegkCm0k"),
+        _protocol(ts, "30256", "<<", f"position fen {fen_prefix} moves {prior_moves}"),
+        _protocol(ts, "30256", ">>", "info depth 12 seldepth 20 score cp -20 time 100 nodes 2000 pv h2h3 f2h4"),
+        _protocol(ts, "30256", ">>", "bestmove h2h3"),
+        _post(ts, "HegkCm0k", "h2h3"),
+    ]
+    log = _write_log(tmp_path, lines)
+    out_dir = tmp_path / "records"
+    summary = backfill_sharp_lines.backfill_logs([str(log)], str(out_dir), max_games=40)
+    assert summary["written"] == ["HegkCm0k"]
+    record = json.loads((out_dir / "HegkCm0k.json").read_text(encoding="utf-8"))
+    first = record["moves"][0]
+    assert first["played"] == "h2h3"
+    assert first["ply"] == 13
+    assert first["moveNumber"] == 7
+    assert first["color"] == "w"
+    assert first["fen"] == "r1b1k3/ppp1qNpp/5n2/4p3/2Bn4/8/PPPP1bPP/RNBQ1K1R w q - 2 7"
+
+
 def test_backfill_tolerates_missing_log_file(tmp_path: Path) -> None:
     """A missing log path is reported as a warning and produces no records instead of crashing."""
     summary = backfill_sharp_lines.backfill_logs([str(tmp_path / "missing.log")], str(tmp_path / "out"))

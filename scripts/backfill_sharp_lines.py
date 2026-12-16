@@ -119,7 +119,7 @@ def _timestamp_to_iso(timestamp: Optional[dt.datetime]) -> Optional[str]:
     return timestamp.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _parse_position(text: str) -> Optional[tuple[chess.Board, list[str], str, int, int, str]]:  # noqa: C901, PLR0911
+def _parse_position(text: str) -> Optional[tuple[chess.Board, list[str], str, int, int, str]]:  # noqa: C901, PLR0911, PLR0912
     """Parse a UCI `position` command into root board, moves, FEN, ply, move number and color."""
     tokens = text.strip().split()
     if not tokens or tokens[0] != "position":
@@ -156,9 +156,13 @@ def _parse_position(text: str) -> Optional[tuple[chess.Board, list[str], str, in
         return None
     root_fen = board.fen()
     root_board = board.copy(stack=False)
-    ply = len(move_tokens) + 1
-    color = "w" if len(move_tokens) % 2 == 0 else "b"
-    move_number = (ply + 1) // 2
+    move_number = board.fullmove_number
+    if board.turn == chess.WHITE:
+        color = "w"
+        ply = move_number * 2 - 1
+    else:
+        color = "b"
+        ply = move_number * 2
     return root_board, move_tokens, root_fen, ply, move_number, color
 
 

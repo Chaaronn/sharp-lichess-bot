@@ -4,20 +4,20 @@ import json
 import queue
 import sys
 from pathlib import Path
-from typing import Iterator
+from typing import Iterable, Iterator, Optional
 from unittest.mock import Mock
 import pytest
 from lib.lichess import stop
 from lib.lichess_bot import (auto_log_directory, enable_faulthandler, register_console_ctrl_handler,
                              watch_control_stream, _console_ctrl_handler, ponder_allowed_for_time_control)
 from lib import config
-from lib.lichess_types import CONFIG_DICT_TYPE
+from lib.lichess_types import CONFIG_DICT_TYPE, EventType
 
 
 class FakeEventStream:
     """Imitate a `requests` streaming response for the control stream."""
 
-    def __init__(self, lines: Iterator[bytes], exception: Exception) -> None:
+    def __init__(self, lines: Iterable[bytes], exception: Optional[Exception]) -> None:
         """
         Build a fake stream that yields `lines` and then either ends cleanly or raises.
 
@@ -54,7 +54,7 @@ def test_watch_control_stream_reconnects_after_clean_stream_end() -> None:
     li = Mock()
     li.get_event_stream.side_effect = streams
 
-    control_queue: queue.Queue = queue.Queue()
+    control_queue: queue.Queue[EventType] = queue.Queue()
 
     watch_control_stream(control_queue, li)
 
@@ -78,7 +78,7 @@ def test_watch_control_stream_logs_clean_stream_end(caplog: pytest.LogCaptureFix
     li = Mock()
     li.get_event_stream.side_effect = streams
 
-    control_queue: queue.Queue = queue.Queue()
+    control_queue: queue.Queue[EventType] = queue.Queue()
 
     with caplog.at_level("WARNING"):
         watch_control_stream(control_queue, li)

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import hashlib
 import json
 import logging
@@ -27,9 +28,17 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
+import time
 from dataclasses import dataclass
+from types import TracebackType
 from typing import Any, Callable, Optional
+
+if sys.platform == "win32":
+    import msvcrt
+else:
+    import fcntl
 
 from lib import sharp_lines
 from scripts import publish_sharp_lines
@@ -46,6 +55,10 @@ DEFAULT_MAX_BYTES = 200 * 1024
 DEFAULT_INTERVAL = 300.0
 DEFAULT_STARTUP_DELAY = 25.0
 GH_TIMEOUT = 60.0
+DEFAULT_LOCK_TIMEOUT = 90.0
+LOCK_POLL_INTERVAL = 0.1
+LOCK_FILENAME = ".publish.lock"
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 ENV_PUBLISH_DISABLED = "SHARP_LINES_PUBLISH_DISABLED"
 ENV_PUBLISH_INTERVAL = "SHARP_LINES_PUBLISH_INTERVAL"
@@ -119,6 +132,13 @@ def find_gh() -> Optional[str]:
     return None
 
 
+def _subprocess_creationflags() -> int:
+    """Return subprocess creation flags that suppress console windows on Windows; 0 on POSIX."""
+    if sys.platform == "win32":
+        return CREATE_NO_WINDOW
+    return 0
+
+
 def default_gh_runner(args: list[str], input_bytes: Optional[bytes] = None) -> GhResult:
     """Run `gh` with stored auth, capturing output and enforcing a timeout."""
     gh_path = find_gh()
@@ -130,6 +150,7 @@ def default_gh_runner(args: list[str], input_bytes: Optional[bytes] = None) -> G
         capture_output=True,
         timeout=GH_TIMEOUT,
         check=False,
+        creationflags=_subprocess_creationflags(),
     )
     return GhResult(
         returncode=completed.returncode,
@@ -225,6 +246,106 @@ def _snippet(text: str, limit: int = 200) -> str:
     return cleaned[:limit]
 
 
+def _try_lock_fd(fd: int) -> bool:
+    """Attempt a non-blocking exclusive OS file lock; return False when another holder owns it."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    try:
+        if sys.platform == "win32":
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _unlock_fd(fd: int) -> None:
+    """Release an OS file lock previously taken by `_try_lock_fd`."""
+    os.lseek(fd, 0, os.SEEK_SET)
+    if sys.platform == "win32":
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+class PublishLock:
+    """
+    Cross-process advisory lock serializing publish cycles in a records directory.
+
+    Uses an OS file lock (`msvcrt.locking` on Windows, `fcntl.flock` on POSIX) on
+    `<records_dir>/.publish.lock`, so the lock is automatically released by the OS if the
+    owning process crashes. `acquire()` retries with a short poll until `timeout` elapses.
+    """
+
+    def __init__(
+        self,
+        records_dir: str,
+        *,
+        timeout: float = DEFAULT_LOCK_TIMEOUT,
+        poll_interval: float = LOCK_POLL_INTERVAL,
+    ) -> None:
+        """Configure the lock file location, wait timeout and retry poll interval."""
+        self.path = os.path.join(records_dir, LOCK_FILENAME)
+        self.timeout = timeout
+        self.poll_interval = poll_interval
+        self._fd: Optional[int] = None
+
+    @property
+    def locked(self) -> bool:
+        """Whether this instance currently holds the lock."""
+        return self._fd is not None
+
+    def acquire(self) -> bool:
+        """Try to acquire the lock until the timeout expires; return whether it was acquired."""
+        directory = os.path.dirname(self.path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        deadline = time.monotonic() + self.timeout
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR)
+        try:
+            if os.fstat(fd).st_size == 0:
+                # Another process may be writing/locking the byte concurrently; retry locking.
+                with contextlib.suppress(OSError):
+                    os.write(fd, b"0")
+            while True:
+                if _try_lock_fd(fd):
+                    self._fd = fd
+                    return True
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    return False
+                time.sleep(self.poll_interval)
+        except BaseException:
+            os.close(fd)
+            raise
+
+    def release(self) -> None:
+        """Release the lock if held; safe to call multiple times and from `finally`."""
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            _unlock_fd(fd)
+        except OSError:
+            LOGGER.debug("Sharp-lines auto-publish: explicit unlock of %s failed; closing handle", self.path)
+        finally:
+            os.close(fd)
+
+    def __enter__(self) -> bool:
+        """Acquire the lock and report whether acquisition succeeded."""
+        return self.acquire()
+
+    def __exit__(
+        self,
+        exc_type: Optional[type[BaseException]],
+        exc: Optional[BaseException],
+        tb: Optional[TracebackType],
+    ) -> None:
+        """Release the lock on leaving the context, including when an exception was raised."""
+        self.release()
+
+
 def publish_once(
     *,
     records_dir: Optional[str] = None,
@@ -237,12 +358,14 @@ def publish_once(
     repo: str = DEFAULT_REPO,
     branch: str = DEFAULT_BRANCH,
     remote_path: str = DEFAULT_REMOTE_PATH,
+    lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
 ) -> str:
     """
     Run one compare-and-publish cycle, returning a short status string.
 
     Never raises: errors are logged and the next cycle retries. Only `gh` subprocesses and
-    metadata HTTP calls touch external state.
+    metadata HTTP calls touch external state. Concurrent calls across processes are serialized
+    with an OS file lock; a caller that cannot acquire it within `lock_timeout` returns "locked".
     """
     try:
         return _publish_once_inner(
@@ -256,13 +379,14 @@ def publish_once(
             repo=repo,
             branch=branch,
             remote_path=remote_path,
+            lock_timeout=lock_timeout,
         )
     except Exception:
         LOGGER.warning("Sharp-lines auto-publish cycle failed; will retry next interval", exc_info=True)
         return "error"
 
 
-def _publish_once_inner(  # noqa: C901, PLR0911, PLR0912
+def _publish_once_inner(
     *,
     records_dir: Optional[str],
     metadata_fetcher: Optional[MetadataFetcher],
@@ -274,6 +398,7 @@ def _publish_once_inner(  # noqa: C901, PLR0911, PLR0912
     repo: str,
     branch: str,
     remote_path: str,
+    lock_timeout: float,
 ) -> str:
     resolved_dir = records_dir if records_dir is not None else sharp_lines.default_output_dir()
     records = publish_sharp_lines.load_records(resolved_dir)
@@ -281,6 +406,42 @@ def _publish_once_inner(  # noqa: C901, PLR0911, PLR0912
         LOGGER.debug("Sharp-lines auto-publish: no tap records in %s; nothing to do", resolved_dir)
         return "no-records"
 
+    lock = PublishLock(resolved_dir, timeout=lock_timeout)
+    with lock as acquired:
+        if not acquired:
+            LOGGER.info(
+                "Sharp-lines auto-publish: another process is already publishing (waited %.1fs); skipping this cycle",
+                lock.timeout,
+            )
+            return "locked"
+        return _publish_cycle_locked(
+            records,
+            metadata_fetcher=metadata_fetcher,
+            gh_runner=gh_runner,
+            username=username,
+            max_games=max_games,
+            generated_at=generated_at,
+            max_bytes=max_bytes,
+            repo=repo,
+            branch=branch,
+            remote_path=remote_path,
+        )
+
+
+def _publish_cycle_locked(  # noqa: C901, PLR0911, PLR0912
+    records: dict[str, JsonDict],
+    *,
+    metadata_fetcher: Optional[MetadataFetcher],
+    gh_runner: Optional[GhRunner],
+    username: str,
+    max_games: int,
+    generated_at: Optional[str],
+    max_bytes: int,
+    repo: str,
+    branch: str,
+    remote_path: str,
+) -> str:
+    """Run the metadata fetch, payload build, remote GET/compare and PUT while holding the lock."""
     fetcher = metadata_fetcher or default_metadata_fetcher
     try:
         metadata = fetcher(username, max_games)

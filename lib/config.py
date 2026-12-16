@@ -246,6 +246,8 @@ def insert_default_values(CONFIG: CONFIG_DICT_TYPE) -> None:
     for section in ["engine", "correspondence"]:
         for ponder in ["ponder", "uci_ponder"]:
             set_config_default(CONFIG, section, key=ponder, default=False)
+    set_config_default(CONFIG, "engine", key="ponder_time_controls", default=[], force_empty_values=True)
+    change_value_to_list(CONFIG, "engine", key="ponder_time_controls")
 
     for greeting in ["hello", "goodbye"]:
         for target in ["", "_spectators"]:

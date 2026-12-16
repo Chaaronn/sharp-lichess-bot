@@ -679,6 +679,8 @@ def play_game(li: lichess.Lichess,
         engine_cfg = config.engine
         ponder_cfg = correspondence_cfg if is_correspondence else engine_cfg
         can_ponder = ponder_cfg.uci_ponder or ponder_cfg.ponder
+        can_ponder = ponder_allowed_for_time_control(can_ponder, is_correspondence, game.speed,
+                                                      engine_cfg.ponder_time_controls)
         move_overhead = msec(config.move_overhead)
         delay = msec(config.rate_limiting_delay)
 
@@ -874,6 +876,20 @@ def is_game_over(game: model.Game) -> bool:
     """Check whether the game is over."""
     status = game.state["status"]
     return status != "started"
+
+
+def ponder_allowed_for_time_control(can_ponder: bool, is_correspondence: bool, game_speed: Optional[str],
+                                    ponder_time_controls: list[str]) -> bool:
+    """
+    Narrow `can_ponder` down to the time controls listed in `engine.ponder_time_controls`.
+
+    An empty list means no restriction -- pondering stays allowed at every speed `can_ponder` already covers.
+    Correspondence games aren't restricted here: they have their own separate `correspondence.ponder` switch
+    and aren't part of the real-time speed buckets (bullet/blitz/rapid/classical) this option targets.
+    """
+    if not can_ponder or is_correspondence:
+        return can_ponder
+    return not ponder_time_controls or game_speed in ponder_time_controls
 
 
 def should_exit_game(board: chess.Board, game: model.Game, prior_game: Optional[model.Game], li: lichess.Lichess,

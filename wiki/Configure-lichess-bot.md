@@ -8,7 +8,13 @@ There are many possible options within `config.yml` for configuring lichess-bot.
     1. `"uci"` for the [Universal Chess Interface](https://wbec-ridderkerk.nl/html/UCIProtocol.html)
     2. `"xboard"` for the XBoard/WinBoard/[Chess Engine Communication Protocol](https://www.gnu.org/software/xboard/engine-intf.html)
     3. `"homemade"` if you want to write your own engine in Python within lichess-bot. See [**Create a homemade engine**](https://github.com/lichess-bot-devs/lichess-bot/wiki/Create-a-homemade-engine).
-- `ponder`: Specify whether your bot will ponder--i.e., think while the bot's opponent is choosing a move.
+- `ponder`: Specify whether your bot will ponder--i.e., think while the bot's opponent is choosing a move. This only has an
+  effect if the engine itself actually sends a ponder move (`bestmove <move> ponder <move>`); check your engine's behavior
+  before relying on it.
+- `ponder_time_controls`: A list of time controls (e.g. `blitz`, `rapid`, `classical`) for which pondering is allowed.
+  Leave empty (or omit it) for no restriction, i.e. pondering is allowed at every time control `ponder` already applies to.
+  Use this to exclude specific time controls--e.g. `bullet`, where a ponder miss's restart overhead matters proportionally
+  more--from a staged pondering rollout. Has no effect on correspondence games; use `correspondence.ponder` for those.
 - `engine_options`: Command line options to pass to the engine on startup. For example, the `config.yml.default` has the configuration
 ```yml
   engine_options:

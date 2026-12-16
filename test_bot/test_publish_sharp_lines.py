@@ -232,46 +232,78 @@ def test_publisher_skips_unfinished_missing_metadata_and_respects_max_games(tmp_
     assert [game["id"] for game in written["games"]] == ["game0002", "game0001"]
 
 
-def test_publisher_size_cap_drops_oldest_and_is_deterministic() -> None:
-    """An oversized payload trims oldest games first while staying valid and deterministic."""
+def test_publisher_compact_serialization_and_pv_shortening_keeps_game_count() -> None:
+    """Compact output plus PV shortening keeps every newest game under the cap before dropping any."""
     records: dict[str, JsonDict] = {}
     metadata: dict[str, JsonDict] = {}
-    pv = ["e2e4", "e7e5", "g1f3", "b8c6"] * 6
-    for index in range(14):
+    pv = ["g1f3", "g8f6", "f3g1", "f6g8"] * 6
+    for index in range(10):
         game_id = f"game{index:04d}"
-        moves = [{
-            "ply": ply,
-            "moveNumber": (ply + 1) // 2,
-            "color": "w" if ply % 2 else "b",
-            "fen": "invalid-fen",
-            "played": "e2e4",
-            "bestmove": "e2e4",
-            "score": {"cp": index},
-            "depth": 10,
-            "seldepth": 20,
-            "timeMs": 100,
-            "nodes": 5000,
-            "pv": pv,
-        } for ply in range(1, 61)]
+        moves = [_move(ply, fen=chess.STARTING_FEN, played="e2e4", pv=pv, score={"cp": index})
+                 for ply in range(1, 51)]
         records[game_id] = _record(game_id, moves)
         metadata[game_id] = _metadata(game_id, createdAt=1_000_000 + index, opening={"eco": "C50", "name": "Italian"})
     payload = publish_sharp_lines.build_payload(records, metadata, max_games=20, generated_at=FIXED_TIME)
     data = publish_sharp_lines.serialize_payload(payload)
     assert len(data) <= publish_sharp_lines.MAX_PAYLOAD_BYTES
-    assert payload["games"][0]["id"] == "game0013"
-    assert len(payload["games"]) < 14
+    assert data.startswith(b'{"schema":1,')
+    assert b"\n  " not in data
+    assert payload["games"][0]["id"] == "game0009"
+    assert len(payload["games"]) == 10
+    pv_lengths = {len(move["pv"]) for game in payload["games"] for move in game["moves"]}
+    pv_san_lengths = {len(move["pvSan"]) for game in payload["games"] for move in game["moves"]}
+    assert pv_lengths == pv_san_lengths
+    assert max(pv_lengths) < 24
+    assert min(pv_lengths) >= 12
     second = publish_sharp_lines.build_payload(records, metadata, max_games=20, generated_at=FIXED_TIME)
     assert publish_sharp_lines.serialize_payload(second) == data
     decoded = json.loads(data)
     assert decoded["schema"] == 1
     assert decoded["generatedAt"] == FIXED_TIME
 
-    single = publish_sharp_lines.build_payload({"game0000": records["game0000"]},
-                                               {"game0000": metadata["game0000"]},
-                                               max_games=20, generated_at=FIXED_TIME)
-    single_data = publish_sharp_lines.serialize_payload(single)
-    assert len(single_data) <= publish_sharp_lines.MAX_PAYLOAD_BYTES
-    assert single["games"][0]["id"] == "game0000"
+
+def test_publisher_limit_payload_size_drops_oldest_only_after_pv_cap() -> None:
+    """Shorten PVs for all games first; once at 1 ply still over cap, drop oldest games only."""
+    def synthetic_games() -> list[JsonDict]:
+        return [{
+            "id": f"game{index}",
+            "moves": [{
+                "ply": 1, "moveNumber": 1, "color": "w", "played": "e2e4", "playedSan": "e4",
+                "pv": ["e2e4"] * 24, "pvSan": ["e4"] * 24,
+            }],
+        } for index in range(3)]
+
+    def synthetic_payload(games: list[JsonDict]) -> JsonDict:
+        return {"schema": 1, "generatedAt": FIXED_TIME, "source": "test", "games": games}
+
+    # Cap chosen so three games fit only after shortening PVs to 1 ply.
+    capped_games: list[JsonDict] = []
+    for game in synthetic_games():
+        capped_move = dict(game["moves"][0])
+        capped_move["pv"] = capped_move["pv"][:1]
+        capped_move["pvSan"] = capped_move["pvSan"][:1]
+        capped_games.append({**game, "moves": [capped_move]})
+    three_cap1_bytes = len(publish_sharp_lines.serialize_payload(synthetic_payload(capped_games)))
+    payload, trimmed = publish_sharp_lines.limit_payload_size(synthetic_payload(synthetic_games()), three_cap1_bytes)
+    assert trimmed is True
+    assert len(payload["games"]) == 3
+    assert [game["id"] for game in payload["games"]] == ["game0", "game1", "game2"]
+    for game in payload["games"]:
+        move = game["moves"][0]
+        assert move["pv"] == ["e2e4"]
+        assert move["pvSan"] == ["e4"]
+    assert len(publish_sharp_lines.serialize_payload(payload)) <= three_cap1_bytes
+    assert payload["generatedAt"] == FIXED_TIME
+
+    # A cap smaller than all three games at 1 ply forces dropping oldest games, keeping game0.
+    one_cap1_bytes = len(publish_sharp_lines.serialize_payload(synthetic_payload([capped_games[0]])))
+    small_cap = one_cap1_bytes + max(1, (three_cap1_bytes - one_cap1_bytes) // 4)
+    payload_small, trimmed_small = publish_sharp_lines.limit_payload_size(
+        synthetic_payload(synthetic_games()), small_cap)
+    assert trimmed_small is True
+    assert 1 <= len(payload_small["games"]) < 3
+    assert payload_small["games"][0]["id"] == "game0"
+    assert len(publish_sharp_lines.serialize_payload(payload_small)) <= small_cap
 
 
 def test_publisher_clock_and_metadata_fixture_parsing(tmp_path: Path) -> None:

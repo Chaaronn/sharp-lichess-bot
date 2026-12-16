@@ -515,8 +515,8 @@ def collect_games(records: dict[str, JsonDict], metadata_by_id: dict[str, JsonDi
 
 
 def serialize_payload(payload: JsonDict) -> bytes:
-    """Serialise the site payload deterministically (stable indentation/key order)."""
-    return (json.dumps(payload, indent=2, ensure_ascii=False, sort_keys=False) + "\n").encode("utf-8")
+    """Serialise the site payload deterministically and compactly (stable key order, no whitespace bloat)."""
+    return (json.dumps(payload, ensure_ascii=False, sort_keys=False, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def _apply_pv_cap(game: JsonDict, cap: int) -> JsonDict:
@@ -539,8 +539,16 @@ def _apply_pv_cap(game: JsonDict, cap: int) -> JsonDict:
     return new_game
 
 
+PV_CAP_STEPS = (24, 20, 16, 12, 10, 8, 6, 4, 2, 1)
+
+
 def limit_payload_size(payload: JsonDict, max_bytes: int = MAX_PAYLOAD_BYTES) -> tuple[JsonDict, bool]:
-    """Trim oldest games and/or PV lengths until the serialised payload fits `max_bytes`."""
+    """
+    Fit the payload under `max_bytes`, preferring game count over long PVs.
+
+    First shorten PVs (pv and pvSan together) for every game in steps from 24 down to 1, keeping all
+    newest games. Only if the payload is still too large at PV length 1 are oldest games dropped.
+    """
     trimmed = False
     data = serialize_payload(payload)
     if len(data) <= max_bytes:
@@ -548,20 +556,22 @@ def limit_payload_size(payload: JsonDict, max_bytes: int = MAX_PAYLOAD_BYTES) ->
     games = payload.get("games")
     if not isinstance(games, list):
         return payload, trimmed
-    while len(games) > 1 and len(data) > max_bytes:
+
+    for cap in PV_CAP_STEPS:
+        if len(data) <= max_bytes:
+            break
+        trial = dict(payload)
+        trial["games"] = [_apply_pv_cap(game, cap) for game in games]
+        payload = trial
+        games = payload["games"]
+        trimmed = True
+        data = serialize_payload(payload)
+
+    while len(data) > max_bytes and len(games) > 1:
         games.pop()
         trimmed = True
         data = serialize_payload(payload)
-    if len(data) > max_bytes:
-        for cap in (16, 12, 8, 6, 4, 3, 2, 1, 0):
-            trial = dict(payload)
-            trial["games"] = [_apply_pv_cap(game, cap) for game in games]
-            payload = trial
-            games = payload["games"]
-            trimmed = True
-            data = serialize_payload(payload)
-            if len(data) <= max_bytes:
-                break
+
     while len(data) > max_bytes and games:
         last_game = games[-1]
         moves = last_game.get("moves") if isinstance(last_game, dict) else None

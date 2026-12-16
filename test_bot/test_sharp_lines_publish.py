@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -438,6 +440,183 @@ def test_payload_respects_max_games_and_200kb_cap(tmp_path: Path) -> None:
     assert decoded["games"][0]["id"] == "game11"
     assert all(game["id"] != "game00" for game in decoded["games"])
     assert body["message"].startswith("Auto-update sharp lines data from live bot (")
+
+
+class SharedStateGh:
+    """Fake gh whose GET reflects prior PUT content and which detects overlapping calls."""
+
+    def __init__(self, *, get_delay: float = 0.2, put_delay: float = 0.2) -> None:
+        """Configure simulated GET/PUT latency and empty initial remote state."""
+        self.get_delay = get_delay
+        self.put_delay = put_delay
+        self._lock = threading.Lock()
+        self._content: Optional[str] = None
+        self._sha = "remote-sha"
+        self.get_calls = 0
+        self.put_calls = 0
+        self.active = 0
+        self.max_active = 0
+
+    def __call__(self, args: list[str], input_bytes: Optional[bytes] = None) -> sharp_lines_publish.GhResult:
+        """Serve the evolving remote file and count overlapping invocations."""
+        is_put = "--method" in args and "PUT" in args
+        with self._lock:
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        try:
+            if is_put:
+                assert input_bytes is not None
+                with self._lock:
+                    self.put_calls += 1
+                time.sleep(self.put_delay)
+                body = json.loads(input_bytes.decode("utf-8"))
+                with self._lock:
+                    self._content = body["content"]
+                    self._sha = "updated-sha"
+                return sharp_lines_publish.GhResult(0, "{}", "")
+            with self._lock:
+                self.get_calls += 1
+                content = self._content
+                sha = self._sha
+            time.sleep(self.get_delay)
+            if content is None:
+                return sharp_lines_publish.GhResult(1, "", "gh: Not Found (HTTP 404)")
+            return sharp_lines_publish.GhResult(0, json.dumps({"sha": sha, "content": content}), "")
+        finally:
+            with self._lock:
+                self.active -= 1
+
+
+def test_concurrent_publish_once_serializes_to_single_put(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Two concurrent publish cycles take the OS lock in turn: one PUT, no 409 warning."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+    gh = SharedStateGh(get_delay=0.15, put_delay=0.15)
+    results: list[str] = []
+    results_lock = threading.Lock()
+    barrier = threading.Barrier(2)
+
+    def worker() -> None:
+        barrier.wait(timeout=5.0)
+        status = sharp_lines_publish.publish_once(
+            records_dir=str(tmp_path),
+            metadata_fetcher=lambda _u, _m: metadata,
+            gh_runner=gh,
+            generated_at=FIXED_TIME,
+        )
+        with results_lock:
+            results.append(status)
+
+    caplog.set_level(logging.WARNING, logger=sharp_lines_publish.LOGGER.name)
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10.0)
+        assert not thread.is_alive()
+    assert sorted(results) == ["published", "unchanged"]
+    assert gh.put_calls == 1
+    assert gh.max_active == 1
+    assert "remote PUT failed" not in caplog.text
+
+
+def test_lock_released_after_error_and_after_raising_cycle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both returned-error cycles and raising cycles release the lock for later cycles."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+
+    def bad_fetcher(_username: str, _max_games: int) -> dict[str, JsonDict]:
+        raise RuntimeError("network down")
+
+    assert sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=bad_fetcher,
+        gh_runner=FakeGh(),
+        generated_at=FIXED_TIME,
+    ) == "metadata-error"
+    probe = sharp_lines_publish.PublishLock(str(tmp_path), timeout=0.0)
+    assert probe.acquire()
+    assert probe.locked
+    probe.release()
+    assert not probe.locked
+
+    original_build_message = sharp_lines_publish.build_commit_message
+
+    def exploding_build_message(_payload: JsonDict) -> str:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sharp_lines_publish, "build_commit_message", exploding_build_message)
+    assert sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "HTTP 404")),
+        generated_at=FIXED_TIME,
+    ) == "error"
+    monkeypatch.setattr(sharp_lines_publish, "build_commit_message", original_build_message)
+
+    gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "HTTP 404"))
+    assert sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=gh,
+        generated_at=FIXED_TIME,
+    ) == "published"
+    assert len(gh.put_calls) == 1
+
+
+def test_publish_lock_released_when_context_raises(tmp_path: Path) -> None:
+    """Leaving a lock context with an exception releases the OS lock for the next acquirer."""
+    lock = sharp_lines_publish.PublishLock(str(tmp_path), timeout=0.0)
+
+    def raise_inside_context() -> None:
+        with lock as acquired:
+            assert acquired
+            raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        raise_inside_context()
+    with sharp_lines_publish.PublishLock(str(tmp_path), timeout=0.0) as acquired:
+        assert acquired
+
+
+def test_locked_timeout_skips_metadata_and_gh(tmp_path: Path) -> None:
+    """A held lock makes a waiting cycle time out as locked without metadata or gh calls."""
+    _write_record(tmp_path, _record("gameA"))
+    metadata = {"gameA": _metadata("gameA")}
+    holder = sharp_lines_publish.PublishLock(str(tmp_path), timeout=1.0)
+    assert holder.acquire()
+    try:
+        gh = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "HTTP 404"))
+        metadata_calls: list[tuple[str, int]] = []
+
+        def fetcher(username: str, max_games: int) -> dict[str, JsonDict]:
+            metadata_calls.append((username, max_games))
+            return metadata
+
+        status = sharp_lines_publish.publish_once(
+            records_dir=str(tmp_path),
+            metadata_fetcher=fetcher,
+            gh_runner=gh,
+            generated_at=FIXED_TIME,
+            lock_timeout=0.05,
+        )
+        assert status == "locked"
+        assert metadata_calls == []
+        assert gh.calls == []
+    finally:
+        holder.release()
+
+    gh_after = FakeGh(get_result=sharp_lines_publish.GhResult(1, "", "HTTP 404"))
+    assert sharp_lines_publish.publish_once(
+        records_dir=str(tmp_path),
+        metadata_fetcher=lambda _u, _m: metadata,
+        gh_runner=gh_after,
+        generated_at=FIXED_TIME,
+    ) == "published"
 
 
 def _tap_job() -> dict[str, Any]:

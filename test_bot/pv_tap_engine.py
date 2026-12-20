@@ -9,6 +9,7 @@ def send_command(command: str) -> None:
 
 send_command("id name PvTapTestEngine")
 send_command("id author lichess-bot tests")
+send_command("option name Sharp Margin type spin default 0 min -1000 max 1000")
 send_command("uciok")
 
 while True:

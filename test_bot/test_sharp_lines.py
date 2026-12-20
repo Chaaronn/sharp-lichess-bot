@@ -27,7 +27,7 @@ def _flush_tap_writer(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
 
 
 def _game(game_id: str) -> model.Game:
-    return cast(model.Game, SimpleNamespace(id=game_id))
+    return cast(model.Game, SimpleNamespace(id=game_id, opponent=SimpleNamespace(is_bot=False)))
 
 
 def _engine_config() -> Configuration:

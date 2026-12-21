@@ -268,6 +268,8 @@ class EngineWrapper:
 
             try:
                 best_move = self.search(board, time_limit, can_ponder, draw_offered, best_move)
+                if isinstance(best_move, chess.engine.PlayResult):
+                    self.accept_draw_offer(best_move, game)
             except chess.engine.EngineError as error:
                 BadMove = (chess.IllegalMoveError, chess.InvalidMoveError)
                 if not any(isinstance(e, BadMove) for e in error.args):
@@ -303,6 +305,25 @@ class EngineWrapper:
         time_limit.depth = self.go_commands.depth
         time_limit.nodes = self.go_commands.nodes
         return time_limit
+
+    def accept_draw_offer(self, result: chess.engine.PlayResult, game: model.Game) -> None:
+        """Accept a pending draw offer when not winning and the opponent is higher rated."""
+        if not self.draw_or_resign.accept_draw_enabled or not check_for_draw_offer(game):
+            return
+
+        if self.draw_or_resign.accept_draw_higher_rated_only:
+            opponent_rating = game.opponent.rating
+            my_rating = game.me.rating
+            if (opponent_rating is None or my_rating is None
+                    or game.opponent.provisional or opponent_rating <= my_rating):
+                return
+
+        score = result.info.get("score")
+        if score is None:
+            return
+        our_score = score.relative.score(mate_score=40000)
+        if our_score <= self.draw_or_resign.accept_draw_score:
+            result.draw_offered = True
 
     def offer_draw_or_resign(self, result: chess.engine.PlayResult, board: chess.Board) -> chess.engine.PlayResult:
         """Offer draw or resign depending on the score of the engine."""

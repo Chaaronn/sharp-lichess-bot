@@ -78,7 +78,7 @@ def _wrapper(**overrides: object) -> engine_wrapper.EngineWrapper:
 
 
 def _result(*, score_cp: Optional[int] = None, mate: Optional[int] = None, include_score: bool = True,
-            turn: chess.Color = chess.WHITE) -> chess.engine.PlayResult:
+            turn: chess.Color = chess.WHITE, move_uci: str = "e2e4") -> chess.engine.PlayResult:
     info: chess.engine.InfoDict = {}
     if include_score:
         engine_score: chess.engine.Score
@@ -87,7 +87,7 @@ def _result(*, score_cp: Optional[int] = None, mate: Optional[int] = None, inclu
         else:
             engine_score = chess.engine.Cp(score_cp if score_cp is not None else 0)
         info["score"] = chess.engine.PovScore(engine_score, turn)
-    return chess.engine.PlayResult(chess.Move.from_uci("e2e4"), None, info)
+    return chess.engine.PlayResult(chess.Move.from_uci(move_uci), None, info)
 
 
 def _repo_config() -> CONFIG_DICT_TYPE:
@@ -216,6 +216,35 @@ def test_uses_our_side_to_move_score_when_playing_black() -> None:
     assert result.draw_offered
 
 
+def test_accepts_pending_draw_offer_clears_resigned() -> None:
+    """Accepting a draw always clears a resign flag set by the stock resign path."""
+    result = _result(score_cp=-1200)
+    result.resigned = True
+    _wrapper().accept_draw_offer(result, _game())
+    assert result.draw_offered
+    assert not result.resigned
+
+
+def test_refused_pending_draw_offer_preserves_resigned() -> None:
+    """Refusing a draw offer does not clear a resign flag set by the stock resign path."""
+    result = _result(score_cp=150)
+    result.resigned = True
+    _wrapper().accept_draw_offer(result, _game())
+    assert not result.draw_offered
+    assert result.resigned
+
+
+def test_no_pending_offer_leaves_proactive_draw_offer_untouched() -> None:
+    """A proactive draw offer already set by the stock path is left alone when no offer is pending."""
+    wrapper = _wrapper(offer_draw_enabled=True, offer_draw_moves=1, offer_draw_score=250, offer_draw_pieces=32)
+    wrapper.scores.append(chess.engine.PovScore(chess.engine.Cp(-250), chess.WHITE))
+    result = _result(score_cp=-250)
+    wrapper.offer_draw_or_resign(result, chess.Board())
+    assert result.draw_offered
+    wrapper.accept_draw_offer(result, _game(draw_pending=False))
+    assert result.draw_offered
+
+
 class _StubEngine(engine_wrapper.EngineWrapper):
     """Engine wrapper that returns a fixed search result without spawning an engine."""
 
@@ -223,27 +252,32 @@ class _StubEngine(engine_wrapper.EngineWrapper):
         super().__init__({}, draw_or_resign)
         self._search_result = search_result
 
-    def search(self, _board: chess.Board, _time_limit: chess.engine.Limit, _ponder: bool, draw_offered: bool,
+    def search(self, board: chess.Board, _time_limit: chess.engine.Limit, _ponder: bool, draw_offered: bool,
                _root_moves: MOVE) -> chess.engine.PlayResult:
         self.received_draw_offered = draw_offered
-        return self._search_result
+        null_score = chess.engine.PovScore(chess.engine.Mate(1), board.turn)
+        self.scores.append(self._search_result.info.get("score", null_score))
+        return self.offer_draw_or_resign(self._search_result, board)
 
 
 class _RecordingLichess:
-    """Lichess client stub that records submitted moves."""
+    """Lichess client stub that records submitted moves and resignations."""
 
     def __init__(self) -> None:
         self.moves: list[tuple[str, chess.engine.PlayResult]] = []
+        self.resigns: list[str] = []
 
     def make_move(self, game_id: str, move: chess.engine.PlayResult) -> None:
         self.moves.append((game_id, move))
 
-    def resign(self, _game_id: str) -> None:
-        pass
+    def resign(self, game_id: str) -> None:
+        self.resigns.append(game_id)
 
 
-def _play_stub_move(monkeypatch: pytest.MonkeyPatch, game: model.Game, result: chess.engine.PlayResult
-                    ) -> chess.engine.PlayResult:
+def _play_stub_move(monkeypatch: pytest.MonkeyPatch, game: model.Game, result: chess.engine.PlayResult, *,
+                    board: Optional[chess.Board] = None, existing_scores: Optional[list[chess.engine.PovScore]] = None,
+                    draw_or_resign_overrides: Optional[dict[str, object]] = None
+                    ) -> tuple[chess.engine.PlayResult, _RecordingLichess]:
     def no_move(*_args: object, **_kwargs: object) -> chess.engine.PlayResult:
         return chess.engine.PlayResult(None, None)
 
@@ -253,10 +287,14 @@ def _play_stub_move(monkeypatch: pytest.MonkeyPatch, game: model.Game, result: c
 
     raw_config = _repo_config()
     raw_config["engine"]["draw_or_resign"]["accept_draw_enabled"] = True
+    if draw_or_resign_overrides:
+        raw_config["engine"]["draw_or_resign"].update(draw_or_resign_overrides)
     engine_cfg = Configuration(raw_config).engine
     engine = _StubEngine(engine_cfg.draw_or_resign, result)
+    if existing_scores:
+        engine.scores.extend(existing_scores)
     li = _RecordingLichess()
-    engine.play_move(chess.Board(),
+    engine.play_move(board if board is not None else chess.Board(),
                      game,
                      cast(Any, li),
                      Timer(),
@@ -266,17 +304,42 @@ def _play_stub_move(monkeypatch: pytest.MonkeyPatch, game: model.Game, result: c
                      datetime.timedelta(0),
                      engine_cfg,
                      datetime.timedelta(0))
+    if li.resigns:
+        assert not li.moves
+        assert len(li.resigns) == 1
+        return result, li
     assert len(li.moves) == 1
-    return li.moves[0][1]
+    return li.moves[0][1], li
 
 
 def test_play_move_accepts_pending_draw_offer_from_search(monkeypatch: pytest.MonkeyPatch) -> None:
     """play_move applies the accept path to a search result when an offer is pending."""
-    result = _play_stub_move(monkeypatch, _game(), _result(score_cp=-250))
+    result, _li = _play_stub_move(monkeypatch, _game(), _result(score_cp=-250))
     assert result.draw_offered
+    assert not result.resigned
 
 
 def test_play_move_does_not_offer_draw_without_pending_offer(monkeypatch: pytest.MonkeyPatch) -> None:
     """play_move never turns an unoffered position into a proactive draw offer."""
-    result = _play_stub_move(monkeypatch, _game(draw_pending=False), _result(score_cp=-250))
+    result, _li = _play_stub_move(monkeypatch, _game(draw_pending=False), _result(score_cp=-250))
     assert not result.draw_offered
+
+
+def test_play_move_accepts_pending_draw_instead_of_resigning(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A pending offer in a resign-worthy position makes a move instead of resigning."""
+    losing_score = chess.engine.PovScore(chess.engine.Cp(-1200), chess.WHITE)
+    board = chess.Board()
+    board.push_uci("e2e4")
+    board.push_uci("e7e5")
+    result, li = _play_stub_move(monkeypatch,
+                                 _game(),
+                                 _result(score_cp=-1200, move_uci="g1f3"),
+                                 board=board,
+                                 existing_scores=[losing_score, losing_score, losing_score],
+                                 draw_or_resign_overrides={"resign_enabled": True,
+                                                           "resign_score": -1000,
+                                                           "resign_moves": 3})
+    assert result.draw_offered
+    assert not result.resigned
+    assert len(li.moves) == 1
+    assert not li.resigns

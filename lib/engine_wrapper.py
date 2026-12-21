@@ -989,6 +989,11 @@ def check_for_draw_offer(game: model.Game) -> bool:
     return bool(game.state.get(f"{game.opponent_color[0]}draw"))
 
 
+def started_from_custom_position(game: model.Game) -> bool:
+    """Whether the game started from a custom position rather than the standard starting position."""
+    return game.variant_name == "From Position" or bool(game.initial_fen and game.initial_fen != "startpos")
+
+
 def get_book_move(board: chess.Board, game: model.Game,
                   polyglot_cfg: Configuration) -> chess.engine.PlayResult:
     """Get a move from an opening book."""
@@ -996,6 +1001,10 @@ def get_book_move(board: chess.Board, game: model.Game,
     use_book = polyglot_cfg.enabled
     max_game_length = polyglot_cfg.max_depth * 2 - 1
     if not use_book or len(board.move_stack) > max_game_length:
+        return no_book_move
+
+    if started_from_custom_position(game):
+        # A custom starting position has no opening-book line of its own; let the engine search from move one.
         return no_book_move
 
     if board.chess960:

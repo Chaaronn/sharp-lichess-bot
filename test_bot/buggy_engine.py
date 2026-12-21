@@ -13,6 +13,7 @@ def send_command(command: str) -> None:
 
 send_command("id name Procrastinator")
 send_command("id author MZH")
+send_command("option name UseSharp type check default true")
 send_command("uciok")
 
 delay_performed = False

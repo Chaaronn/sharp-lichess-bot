@@ -48,6 +48,7 @@ def log(line: str) -> None:
 send_command("id name PonderTerminateTestEngine")
 send_command("id author lichess-bot tests")
 send_command("option name Ponder type check default false")
+send_command("option name UseSharp type check default true")
 send_command("uciok")
 
 # Replies keyed by the number of moves already played before the bot's move (Black).

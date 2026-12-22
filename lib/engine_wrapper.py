@@ -189,6 +189,13 @@ class EngineWrapper:
         """
         try:
             extra_options = {} if game is None else game_specific_options(game)
+            if not isinstance(self.engine, FillerEngine):
+                # These game-specific overrides are optional engine features.
+                # Do not hide unsupported options explicitly set in the config.
+                extra_options = {
+                    name: value for name, value in extra_options.items()
+                    if name.casefold() not in {"usesharp", "sharp margin"} or name in self.engine.options
+                }
             self.engine.configure(cast(OPTIONS_TYPE, options | extra_options))
         except Exception:
             self.engine.close()
